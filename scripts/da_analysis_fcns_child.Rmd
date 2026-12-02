@@ -1,0 +1,700 @@
+<!--
+Differential-abundance helper functions used by diversity_diffabund.Rmd.
+
+The functions retain the legacy parent interface but centralise validation and
+avoid attaching packages or printing development diagnostics. They deliberately
+use DESeq2's Cook's-distance handling rather than preprocessing counts with a
+model-agnostic outlier rule.
+-->
+
+```{r define-da-analysis-functions, include=FALSE, warning=FALSE, message=FALSE}
+required_da_packages <- c(
+  "phyloseq", "DESeq2", "ANCOMBC", "dplyr", "ggplot2", "ggpubr",
+  "ggrastr", "S4Vectors"
+)
+missing_da_packages <- required_da_packages[
+  !vapply(required_da_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+if (length(missing_da_packages)) {
+  stop(
+    "da_analysis_fcns_child.Rmd requires: ",
+    paste(missing_da_packages, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+.assert_named_plot_list <- function(x, name) {
+  if (!is.list(x) || is.null(names(x))) {
+    stop(name, " must be a named list.", call. = FALSE)
+  }
+  invisible(x)
+}
+
+.empty_qc_plot <- function(title = "Too few p-values to assess") {
+  ggplot2::ggplot() +
+    ggplot2::geom_blank() +
+    ggplot2::labs(title = title) +
+    ggplot2::theme_classic(base_size = 12) +
+    ggplot2::theme(
+      plot.title = ggplot2::element_text(hjust = 0.5),
+      axis.line = ggplot2::element_blank(),
+      axis.text = ggplot2::element_blank(),
+      axis.ticks = ggplot2::element_blank()
+    )
+}
+
+remove_zero_variance_taxa <- function(ps_obj) {
+  if (!methods::is(ps_obj, "phyloseq")) stop("ps_obj must be a phyloseq object.", call. = FALSE)
+  otu <- as(phyloseq::otu_table(ps_obj), "matrix")
+  margin <- if (phyloseq::taxa_are_rows(ps_obj)) 1L else 2L
+  variances <- apply(otu, margin, stats::var, na.rm = TRUE)
+  keep <- is.finite(variances) & variances > 0
+  if (!any(keep)) stop("All taxa have zero or undefined variance.", call. = FALSE)
+  phyloseq::prune_taxa(names(variances)[keep], ps_obj)
+}
+
+fit_all_da_models <- function(ps_obj) {
+
+  dds <- phyloseq::phyloseq_to_deseq2(ps_obj, as.formula(paste0("~", var_formula_deseq)))
+  dds <- DESeq2::DESeq(dds, test="Wald", fitType = "parametric", sfType = "poscounts")
+  dds_fit_success <- S4Vectors::mcols(dds)$betaConv #
+  dds_fit_success[which(is.na(dds_fit_success))] <- FALSE
+
+  anc <- ANCOMBC::ancombc2(data = ps_obj, tax_level = taxon_level,
+                  fix_formula = var_formula_ancom, p_adj_method = "BH",
+                  prv_cut = 0.10, lib_cut = 0)#,
+  anc_fit_success <- rownames(phyloseq::tax_table(ps_obj)) %in% anc$res$taxon # anc$res$taxon are amplicons
+
+  return(dds_fit_success & anc_fit_success)
+}
+
+qc_result_p_distr <- function(res, rda_outfile) {
+  if (!is.list(res) || !length(res)) return(.empty_qc_plot())
+  tables <- lapply(res, function(x) if (is.null(x)) NULL else as.data.frame(x))
+  tables <- tables[vapply(tables, function(x) !is.null(x) && nrow(x) >= 5L, logical(1))]
+  if (!length(tables)) return(.empty_qc_plot())
+  res_tbl <- dplyr::bind_rows(tables)
+  save(res, res_tbl, file = rda_outfile)
+  required <- c("baseMean", "pdeseq", "pancom")
+  if (!all(required %in% names(res_tbl))) return(.empty_qc_plot("P-value QC columns unavailable"))
+  positive <- is.finite(res_tbl$baseMean) & res_tbl$baseMean > 0
+  if (sum(positive) < 5L) return(.empty_qc_plot())
+  breaks <- unique(stats::quantile(res_tbl$baseMean[positive], probs = 0:7 / 7, na.rm = TRUE))
+  if (length(breaks) < 3L) return(.empty_qc_plot("Insufficient abundance range for p-value QC"))
+  breaks[1] <- breaks[1] - .Machine$double.eps
+  breaks[length(breaks)] <- breaks[length(breaks)] + .Machine$double.eps
+  bins <- cut(res_tbl$baseMean, breaks = breaks, include.lowest = TRUE)
+  summarise_small_p <- function(values) tapply(values, bins, function(p) mean(p < 0.01, na.rm = TRUE))
+  make_panel <- function(ratios, method) {
+    frame <- data.frame(bin = factor(names(ratios), levels = names(ratios)), ratio = as.numeric(ratios))
+    ggplot2::ggplot(frame, ggplot2::aes(x = .data$bin, y = .data$ratio)) +
+      ggplot2::geom_col() + ggplot2::theme_classic(base_size = 10) +
+      ggplot2::labs(x = "Normalised-abundance bin", y = paste0("Fraction of ", method, " p-values < 0.01")) +
+      ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 45, hjust = 1))
+  }
+  ggpubr::ggarrange(
+    make_panel(summarise_small_p(res_tbl$pdeseq), "DESeq2"),
+    make_panel(summarise_small_p(res_tbl$pancom), "ANCOM-BC2"),
+    ncol = 2, nrow = 1
+  )
+}
+
+order_level2_by_p <- function(two_level_list) {
+  .assert_named_plot_list(two_level_list, "two_level_list")
+  for (key1 in names(two_level_list)) {
+    entries <- two_level_list[[key1]]
+    if (!length(entries)) next
+    if (is.null(names(entries))) stop("Each non-empty second-level list must be named.", call. = FALSE)
+    p_values <- suppressWarnings(as.numeric(sub(" .*", "", names(entries))))
+    two_level_list[[key1]] <- entries[order(p_values, na.last = TRUE)]
+  }
+  two_level_list
+}
+
+print_volcanos_and_dotplots <- function(volcano_figs, volcano_filename, dotplot_figs, dotplot_filename) {
+  write_plot_collection <- function(collection, filename) {
+    .assert_named_plot_list(collection, deparse(substitute(collection)))
+    dir.create(dirname(filename), recursive = TRUE, showWarnings = FALSE)
+    grDevices::pdf(filename, height = 75 / 25.4, width = 100 / 25.4, onefile = TRUE)
+    on.exit(grDevices::dev.off(), add = TRUE)
+    for (level_name in names(collection)) {
+      plots <- collection[[level_name]]
+      if (!length(plots)) next
+      for (plot_name in names(plots)) print(plots[[plot_name]])
+    }
+    grDevices::dev.off()
+    on.exit(NULL, add = FALSE)
+  }
+  write_plot_collection(volcano_figs, volcano_filename)
+  write_plot_collection(dotplot_figs, dotplot_filename)
+  invisible(c(volcano = volcano_filename, dotplot = dotplot_filename))
+}
+
+get_multi_da_results <- function(ps_obj, interaction_name = NULL, contrast = NULL, deseq_formula = NULL, ancom_formula = NULL) {
+
+  dds <- phyloseq::phyloseq_to_deseq2(ps_obj, as.formula(deseq_formula)) # rownames are asvs, but no row data transferred
+
+  ntaxa_pre <- phyloseq::ntaxa(ps_obj)
+
+  dds <- DESeq2::DESeq(dds, test="Wald", fitType = "parametric", sfType = "poscounts")
+  deseq_fit_success <- S4Vectors::mcols(dds)$betaConv
+
+  anc <- ANCOMBC::ancombc2(data = ps_obj, tax_level = taxon_level,
+                  fix_formula = ancom_formula, #paste0(gsub("\\*", " * ", var_formula_adonis), " + 1"),
+                  p_adj_method = "BH",
+                  prv_cut = 0.10, lib_cut = 0) #,
+  anc_fit_success <- rownames(phyloseq::tax_table(ps_obj)[, taxon_level]) %in% anc$res$taxon # in ancombc v2.9.2 anc$res$taxon is the ASV, in Bioc version, anc$res$taxon was taxon Latin name
+
+  fit_success <- deseq_fit_success & anc_fit_success
+  ntaxa_post <- length(which(fit_success))
+
+  if (ntaxa_post < 5) {
+    return(ntaxa_post)
+  }
+
+  dds <- dds[which(fit_success),]
+  ps_obj2 <- phyloseq::prune_taxa(fit_success, ps_obj) # use prune_taxa with a bare logical vector rather than subset_taxa
+  if (!is.null(contrast)) {
+    res <- DESeq2::results(dds, contrast=contrast) # for names of results, use resultsNames(dds)
+    int_contrast_name <- paste0(contrast, collapse = " ")
+  } else if (!is.null(interaction_name)) {
+    res <- DESeq2::results(dds, name = interaction_name)
+    int_contrast_name <- interaction_name
+  }
+  res <- cbind(data.frame(phyloseq::tax_table(ps_obj2)), as(res, "data.frame"))
+  res <- data.frame(asv = rownames(res),
+              contrast = int_contrast_name,
+              res,
+              log2FCd_pd = paste0(round(res$log2FoldChange, 3),
+                                ", ", signif(res$pvalue,1)),
+              stringsAsFactors = FALSE)
+
+  res <- res %>% dplyr::rename(lfcdeseq = log2FoldChange, pdeseq = pvalue, fdrdeseq = padj)
+  res$which_fit_success <- which(fit_success) # row-numbers of retained rows from the ps_obj, which successfully fitted.
+
+  if (!is.null(contrast)) {
+    anc_res <- anc$res[which(fit_success),] %>% dplyr::select(dplyr::starts_with(c("p_", "q_", "lfc_"))) %>% dplyr::select(dplyr::contains(contrast[1])) %>% dplyr::select(!dplyr::contains(":"))
+  } else if (!is.null(interaction_name)) {
+    anc_res <- anc$res[which(fit_success),] %>% dplyr::select(dplyr::starts_with(c("p_", "q_", "lfc_"))) %>% dplyr::select(dplyr::contains(":"))
+  }
+  colnames(anc_res) <- c("pancom", "qancom", "lfcancom")
+  anc_res$log2FCa_pa <- paste0(round(anc_res$lfcancom, 3),
+                                ", ", signif(anc_res$pancom,1))
+  res <- cbind(res, anc_res)
+  return(res)
+}
+
+analyse_main_effects_and_interactions <- function(colour_col, volcano_colours) {
+
+  rslt_names_to_cols <- list()
+  if (params_var2 != "") {
+    for (i0 in 1:(length(params_var1_levels)-1)) {
+      for (i in (i0+1):length(params_var1_levels)) {
+        for (j0 in 1:(length(params_var2_levels)-1)) {
+          for (j in (j0+1):length(params_var2_levels)) {
+
+            int_name <- paste0(params_var1,params_var1_levels[i],".",params_var2,params_var2_levels[j]) # use these to extract results
+            int_name_key <- paste0("INT ", paste0(params_var1,params_var1_levels[i0],".",params_var2,params_var2_levels[j0]), " ", int_name, " int(", params_var1_levels[i], "-", params_var1_levels[i0], ").(", params_var2_levels[j], "-", params_var2_levels[j0], ")") # 1)INT;  2)base levels; 3)changed levels; 4)display string
+            keep_cols <- which(phyloseq::sample_data(ps2_glom)[[params_var1]] %in% params_var1_levels[c(1,i)] &
+                               phyloseq::sample_data(ps2_glom)[[params_var2]] %in% params_var2_levels[c(1,j)])
+
+            varstable <- table(data.frame(phyloseq::sample_data(ps2_glom))[keep_cols,c(params_var1, params_var2)] %>%
+                                 mutate(!!sym(params_var1) := as.character(!!sym(params_var1)),
+                                        !!sym(params_var2) := as.character(!!sym(params_var2)) ))
+            if (nrow(varstable) < 2 | ncol(varstable) < 2 | min(varstable) < 2) next
+
+            rslt_names_to_cols[[int_name_key]] <- keep_cols
+          }
+        }
+      }
+    }
+  }
+
+  for (i in 1:(length(params_var1_levels)-1)) {
+    for (j in (i+1):length(params_var1_levels)) {
+      contrast <- c(params_var1, params_var1_levels[j], params_var1_levels[i])
+      contrast_name_key <- paste0("CON ", paste0(contrast, collapse="***")) # split this with "\\*\\*\\*"
+      keep_cols <- which(phyloseq::sample_data(ps2_glom)[[params_var1]] %in% params_var1_levels[c(i,j)])
+
+      varstable <- table(as.character(phyloseq::sample_data(ps2_glom)[[params_var1]][keep_cols])) # as character needed, or all levels of the factor will be included (including levels not represented)
+      if (length(varstable) < 2 | min(varstable) < 2) next # less than two var1 levels, or fewer than two samples in one of the levels
+
+      rslt_names_to_cols[[contrast_name_key]] <- keep_cols
+    }
+  }
+  if (params_var2 != "") {
+    for (i in 1:(length(params_var2_levels)-1)) {
+      for (j in (i+1):length(params_var2_levels)) {
+        contrast <- c(params_var2, params_var2_levels[j], params_var2_levels[i])
+        contrast_name_key <- paste0("CON ", paste0(contrast, collapse="***")) # split this with "\\*\\*\\*"
+        keep_cols <- which(phyloseq::sample_data(ps2_glom)[[params_var2]] %in% params_var2_levels[c(i,j)])
+
+        varstable <- table(as.character(phyloseq::sample_data(ps2_glom)[[params_var2]][keep_cols])) # as character needed, or all levels of the factor will be included (including levels not represented)
+        if (length(varstable) < 2 | min(varstable) < 2) next # less than two var2 levels, or fewer than two samples in one of the levels
+
+        rslt_names_to_cols[[contrast_name_key]] <- keep_cols
+      }
+    }
+  }
+
+  for (key_name in names(rslt_names_to_cols)) {
+    key_name_output <- gsub("^INT", "interact", key_name)
+    key_name_output <- gsub("^CON", "contrast", key_name_output)
+    key_name_output_title <- key_name_output
+    if (grepl("\\*\\*\\*", key_name)) {
+      key_name_tmp <- unlist(strsplit(key_name_output, "\\*\\*\\*"))
+      key_name_output <- paste0(key_name_tmp[1], " ", key_name_tmp[2], "-", key_name_tmp[3])
+      key_name_output_title <- paste0(key_name_tmp[1], " ", key_name_tmp[3], "<- ->", key_name_tmp[2]) # control level will be favoured to the left of the volcano plot
+    }
+    keep_cols <- rslt_names_to_cols[[key_name]]
+
+    nsubj <- length(unique(as.character(phyloseq::sample_data(ps2_glom)[[params_varsubj]])[keep_cols]))
+    min_subj_count <- params_subj_thresh * nsubj
+    keep_row_minsubj <- apply(t(phyloseq::otu_table(ps2_glom)@.Data)[,keep_cols, drop = FALSE], 1,
+                              function(x,
+                                       min_subjs = min_subj_count,
+                                       subj_vec = as.character(phyloseq::sample_data(ps2_glom)[[params_varsubj]])[keep_cols]) { # subj vec may have dups, ok
+                                  length(unique(subj_vec[which(x > 0)])) >= min_subjs
+                              }) # a vector of TRUE/FALSE
+    main_effects_error_msgs[[taxon_level]] <<- paste0(main_effects_error_msgs[[taxon_level]],
+                        "\n\nanalysing main effects and interactions (", key_name_output,
+                        "): in ", length(keep_cols), " samples with relevant metadata, ",
+                        length(which(keep_row_minsubj)), " of ", phyloseq::ntaxa(ps2_glom),
+                        " taxa have at least ", min_subj_count, " ", params_varsubj,
+                        "s (= user-spec minimum fraction ", params_subj_thresh,
+                        " x ", nsubj, " ", params_varsubj,"s)")
+
+    if (length(which(keep_row_minsubj)) <= 4) {
+      main_effects_error_msgs[[taxon_level]] <<- paste0(main_effects_error_msgs[[taxon_level]],
+                        " -> skipping DA analysis\n")
+      next
+    } else {
+      main_effects_error_msgs[[taxon_level]] <<- paste0(main_effects_error_msgs[[taxon_level]], ", ok\n")
+    }
+
+    keep_rows_minsamplescov <- rowSums(t(phyloseq::otu_table(ps2_glom)@.Data)[, keep_cols, drop = FALSE] >= params_asv_min_depth) >= length(keep_cols)*params_asv_min_frac_samples
+    main_effects_error_msgs[[taxon_level]] <<- paste0(main_effects_error_msgs[[taxon_level]],
+                      "\n\nanalysing main effects and interactions (", key_name_output,
+                      "): in ", length(keep_cols), " samples with relevant metadata, ",
+                      length(which(keep_rows_minsamplescov)), " of ", phyloseq::ntaxa(ps2_glom),
+                      " taxa have at least ", params_asv_min_depth,
+                      " (user-spec minimum) ASV counts in at least ",
+                      (length(keep_cols)*params_asv_min_frac_samples),
+                      " samples (= user-spec minimum fraction ", params_asv_min_frac_samples,
+                      " x ", length(keep_cols), " relevant samples)")
+    if (length(which(keep_rows_minsamplescov)) <= 4) {
+      main_effects_error_msgs[[taxon_level]] <<- paste0(main_effects_error_msgs[[taxon_level]],
+                        " -> skipping DA analysis\n")
+      next
+    } else {
+      main_effects_error_msgs[[taxon_level]] <<- paste0(main_effects_error_msgs[[taxon_level]], ", ok\n")
+    }
+
+    keep_rows <- which(keep_row_minsubj & keep_rows_minsamplescov) # apply these just when requesting results
+    if (length(keep_rows) <= 4) {
+      main_effects_error_msgs[[taxon_level]] <<- paste0(main_effects_error_msgs[[taxon_level]],
+                        "\n\nanalysing main effects and interactions (", key_name_output,
+                        "): <= 4 taxa have subject count >= minimum AND >= minimum sample count ",
+                        "with at least minimum ASV count -> skipping DA analysis\n")
+      next
+    }
+
+    ps2_glom_tmp <- phyloseq::prune_samples(1:nsamples(ps2_glom) %in% keep_cols, ps2_glom)
+    ps2_glom_keep <- phyloseq::prune_taxa(1:ntaxa(ps2_glom) %in% keep_rows, ps2_glom_tmp)
+
+    tax_mtx_tmp <- as.data.frame(phyloseq::tax_table(ps2_glom_keep)) #tax_mtx[keep_rows, , drop = FALSE] # local copy
+    mat2_tmp     <-     mat2[keep_rows, keep_cols, drop = FALSE] # local copy of normalised counts matrix
+    mat2_raw_tmp <- mat2_raw[keep_rows, keep_cols, drop = FALSE] # data with original outliers
+
+    tax_extra <- matrix(rep("root", 2*nrow(tax_mtx_tmp)), ncol = 2)
+    colnames(tax_extra) <- c("root0", "root1")
+    tax_mtx_tmp <- cbind(tax_extra, tax_mtx_tmp)
+    taxa_for_labels <- colnames(tax_mtx_tmp)[(ncol(tax_mtx_tmp)-2):ncol(tax_mtx_tmp)] # 3 labels
+
+    int_contrast_name <- ""
+    res <- data.frame()
+    ntaxa_pre <- phyloseq::ntaxa(ps2_glom_keep)
+    if (substr(key_name, 1, 3) == "CON") {
+      contrast <- unlist(strsplit(substr(key_name, 5, 10000), "\\*\\*\\*"))
+      int_contrast_name <- paste0(contrast, collapse = " ")
+      sheet_name <- paste0(substr(taxon_level,1,2), " ", substr(key_name_output, 10, 10000))
+      sheet_name <- substr(sheet_name, 1, 31)
+      plot_title <- paste0(taxon_level, "\n", substr(key_name_output_title, 10, 10000))
+      res <- get_multi_da_results(ps2_glom_keep, interaction_name = NULL, contrast = contrast, deseq_formula = dds_formula, ancom_formula = var_formula_ancom) # deseq_formula expects tilde, ancom_formula does not; both are text
+    } else if (substr(key_name, 1, 3) == "INT") {
+      int_contrast_name <- unlist(strsplit(key_name, " "))[3] # key_name is "INT var1level1.var2level1 var1level2.var2level2 int(level2-level1).(level2-level1)" # multiple base levels could be associated with same set of alt levels
+      sheet_name <- paste0(substr(taxon_level,1,2), " ", unlist(strsplit(key_name, " "))[4])
+      sheet_name <- substr(sheet_name, 1, 31)
+      plot_title <- paste0(taxon_level, "\n", unlist(strsplit(key_name, " "))[4])
+      res <- get_multi_da_results(ps2_glom_keep, interaction_name = int_contrast_name, contrast = NULL, deseq_formula = dds_formula, ancom_formula = var_formula_ancom) # deseq_formula expects tilde, ancom_formula does not; both are text
+    }
+    if (is.numeric(res)) { # it's an ntaxa_post less than 5, and no table of results is being returned
+      main_effects_error_msgs[[taxon_level]] <<- paste0(main_effects_error_msgs[[taxon_level]],
+                        "\n\nanalysing main effects and interactions (", key_name_output,
+                        "): <= 4 taxa were fitted by both DESeq and ANCOMBC",
+                        " -> skipping DA analysis\n")
+      next
+    }
+    ntaxa_post <- nrow(res)
+
+    if (nrow(res) > 4) main_effects_p_qc[[paste0(taxon_level, " ", int_contrast_name)]] <<- as(res, "data.frame") # store for qc analysis later
+
+    mat2_tmp <- mat2_tmp[res$which_fit_success,]
+    mat2_raw_tmp <- mat2_raw_tmp[res$which_fit_success,]
+    tax_mtx_tmp <- tax_mtx_tmp[res$which_fit_success,]
+    ps2_glom_keep <- phyloseq::prune_taxa(1:ntaxa(ps2_glom_keep) %in% res$which_fit_success, ps2_glom_keep)
+
+    res$pdeseq[which(is.na(res$pdeseq))] <- 1
+    res$fdrdeseq[which(is.na(res$fdrdeseq))] <- 1
+
+    fdr_cutoff <- if (min(res$fdrdeseq) > params_fdr_thresh) -1 else params_fdr_thresh
+    res$sig <- "ns"
+    res$sig[which(res$fdrdeseq < fdr_cutoff & res$lfcdeseq < 0)] <- "dn"
+    res$sig[which(res$fdrdeseq < fdr_cutoff & res$lfcdeseq > 0)] <- "up"
+    sig <- subset(res, fdrdeseq < fdr_cutoff)
+    nonsig <- subset(res, fdrdeseq >= fdr_cutoff)
+    rownames(sig) <- NULL
+    diff_abund_xls_sheets[["group_contrasts"]][[sheet_name]] <<- res
+
+    p_rank <- min(rank(res$pdeseq)[which(res$fdrdeseq >= fdr_cutoff)])-0.5 # midway between rank satisfying padj criterion and not satisfying it
+    p_cutoff_plot <- fdr_cutoff * p_rank / nrow(res) # comes from Qcutoff = Pcutoff / (Pcutoffrank/num_rows)
+
+    max_text_sz <- 6/(max(nchar(res[,colour_col]))/10)
+    max_text_sz <- if (max_text_sz > 6) 6 else max_text_sz
+
+    p1 <- ggplot() +
+      {if (length(unique(res[,colour_col])) == nrow(res)) geom_point(data = res, mapping = aes(x=lfcdeseq, y=-log10(pdeseq),
+                          color=!!sym(colour_col)), shape = 16, size = 0.3) else
+              geom_point_rast(data = res, mapping = aes(x=lfcdeseq, y=-log10(pdeseq),
+                          color=!!sym(colour_col)), shape = 16, size = 0.3)} +
+      {if (nrow(sig) > 0) geom_hline(yintercept = -log10(p_cutoff_plot), linetype = "dashed",
+                 color = "black", linewidth = 0.17)} +
+      annotate(geom="text", x = sum(range(res$lfcdeseq)/2),
+               y = max(-log10(res$pdeseq))*1.1, label = plot_title, size = 2.667) +
+      {if (nrow(sig) > 0)
+             geom_point(data = sig,
+                        mapping = aes(x = lfcdeseq, y = -log10(pdeseq),
+                                      color = !!sym(colour_col),
+                                      label = !!sym(taxa_for_labels[2]),
+                                      label2 = !!sym(taxa_for_labels[3]),
+                                      label3 = log2FCd_pd,
+                                      label4 = log2FCa_pa),
+                        shape = 16, size = 0.3)
+        } +
+      scale_x_continuous(expand = expansion(c(0.05,0.05))) +
+      scale_y_continuous(limits = c(0,1.2*max(-log10(res$pdeseq))), expand = expansion(c(0,0))) +
+      theme_classic(base_size = 12) +
+      theme(legend.text = element_text(size = max_text_sz),
+            legend.spacing.y = unit(1, "mm"),
+            legend.key.size = unit(1, "mm"),
+            legend.position="right") +
+      scale_color_manual(values = volcano_colours) +
+      xlab("log2(Fold Change)") +
+      ylab("-log10(p)") +
+      guides(colour = guide_legend(ncol = 1))
+
+    main_effects_volcano_figs[[taxon_level]][[sheet_name]] <<- p1
+
+    dotplot_colour_var <- ""
+    dotplot_colours <- c()
+    dotplot_xvar <- ""
+    if (substr(key_name, 1, 3) == "CON") {
+      contrast <- unlist(strsplit(substr(key_name, 5, 10000), "\\*\\*\\*"))
+      dotplot_xvar <- contrast[1]
+      if (contrast[1] == params_var1) {
+        if (params_var2 == "") { # colour by var1 instead
+          dotplot_colour_var <- params_var1
+          dotplot_colours <- colfunc(length(params_var1_levels))
+          names(dotplot_colours) <- params_var1_levels
+        } else {
+          dotplot_colour_var <- params_var2
+          dotplot_colours <- colfunc2(length(params_var2_levels))
+          names(dotplot_colours) <- params_var2_levels
+        }
+      } else {
+        dotplot_colour_var <- params_var1
+        dotplot_colours <- colfunc(length(params_var1_levels))
+        names(dotplot_colours) <- params_var1_levels
+      }
+    } else if (substr(key_name, 1, 3) == "INT") {
+      dotplot_xvar <- params_var1
+      dotplot_colour_var <- params_var2
+      dotplot_colours <- colfunc2(length(params_var2_levels))
+      names(dotplot_colours) <- params_var2_levels
+    }
+
+    for (l in 1:nrow(res)) {
+      tmp1 <- data.frame(data = mat2_raw_tmp[l, , drop = TRUE], # keep_cols has already been applied
+                    varsubj = phyloseq::sample_data(ps2_glom_keep)[[params_varsubj]],
+                    var1 = phyloseq::sample_data(ps2_glom_keep)[[dotplot_xvar]],
+                    var2 = phyloseq::sample_data(ps2_glom_keep)[[dotplot_colour_var]],
+                    alpha = ifelse(params_plot_outlier_corr == "true", 0.3, 0))
+      tmp2 <- data.frame(data = mat2_tmp[l, , drop = TRUE], # keep_cols has already been applied
+                    varsubj = phyloseq::sample_data(ps2_glom_keep)[[params_varsubj]],
+                    var1 = phyloseq::sample_data(ps2_glom_keep)[[dotplot_xvar]],
+                    var2 = phyloseq::sample_data(ps2_glom_keep)[[dotplot_colour_var]],
+                    alpha = 1)
+      tmp <- rbind(tmp1, tmp2) # tmp2, outlier-replaced values with higher opacity, last to be plotted
+
+      pF <- 1
+      if (substr(key_name_output, 1, 3) == "int") {
+        std_aov_table <- summary(aov(data ~ var1*var2, data = tmp2))[[1]]
+        pF <- std_aov_table["var1:var2","Pr(>FALSE)"]
+      } else { # a contrast, so only one variable, namely var1/dotplot_xvar
+        std_aov_table <- summary(aov(data ~ var1, data = tmp2))[[1]]
+        pF <- std_aov_table["var1","Pr(>FALSE)"]
+      }
+
+      colnames(tmp) <- c("log_count_rm_batch", params_varsubj, dotplot_xvar, ifelse(params_var2 == "", "other", dotplot_colour_var), "alpha")
+      colnames(tmp)[which(duplicated(colnames(tmp)))] <- paste0(colnames(tmp)[which(duplicated(colnames(tmp)))], "_") # in case params_varsubj is used as params_var1 or params_var2
+      tfl_ltr1 <- substr(taxa_for_labels, 1, 1) # first letters of taxa_for_labels
+      tax_name <- paste0(tfl_ltr1[1], ":", tax_mtx_tmp[l,ncol(tax_mtx_tmp)-2], " ",
+                         tfl_ltr1[2], ":", tax_mtx_tmp[l,ncol(tax_mtx_tmp)-1], " ",
+                         tfl_ltr1[3], ":", tax_mtx_tmp[l,ncol(tax_mtx_tmp)])
+      sig_stars <- if (res$fdrdeseq[l] < 0.05) "**" else if (res$fdrdeseq[l] < 0.25) "*" else ""
+      plot_subtitle <- paste0("tx: ", tax_name, "\nDESeq: l2FC:", signif(res$lfcdeseq[l], 3), #" lfcSE:", signif(res$lfcSE[l], 3),
+                       " p:", signif(res$pdeseq[l], 2), " fdr:", signif(res$fdrdeseq[l], 2), " ", sig_stars,
+                       "\nANCOM: l2FC:", signif(res$lfcancom[l], 3), " p:", signif(res$pancom[l], 2), " q:", signif(res$qancom[l], 2),
+                       "\nAOV p:", signif(pF, 2), "\n") # include Paov to check DESeq's result
+      p <- ggplot(tmp, aes(x = !!sym(dotplot_xvar),
+                           y = log_count_rm_batch,
+                           color = !!sym(dotplot_colour_var),
+                           alpha = alpha)) +
+          geom_point(position = position_jitterdodge()) + #, color = plot_colour) +
+          scale_color_manual(values = dotplot_colours) +
+          scale_alpha_identity() +
+          theme_classic(base_size = 8) +
+          theme(plot.subtitle = element_text(size = 6)) +
+          labs(title = plot_title, subtitle = plot_subtitle) + xlab(dotplot_xvar) + ylab("log2 counts, VSTr") #+
+      dotplot_name <- paste0(res$pdeseq[l], " ", int_contrast_name, " line", l) # line l here, because there may be multiple amplicons assigned to same species, and we do not overwrite; include pval so we can sort by most sig
+      main_effects_dotplot_figs[[taxon_level]][[dotplot_name]] <<- p
+    }
+  }
+}
+
+do_var1_contrasts_at_var2_values <- function(var1_name, var1_levels, var2_name, var2_levels, colour_col, volcano_colours) {
+
+  for (i in 1:(length(var1_levels)-1)) {
+    for (j in (i+1):length(var1_levels)) {
+      contrast <- c(var1_name,var1_levels[j],var1_levels[i]) # name of factor, name of numerator, name of denominator of fold change
+      for (k in 1:length(var2_levels)) {
+        var2_level <- var2_levels[k]
+
+        plot_title <- paste0(taxon_level, ": ", var2_name, "=", var2_level, "\n",
+                             contrast[3],"<- ->",contrast[2])
+
+        keep_cols <- which(phyloseq::sample_data(ps2_glom)[[var1_name]] %in% contrast[2:3] &
+                           phyloseq::sample_data(ps2_glom)[[var2_name]] == var2_level)
+
+        var1table <- table(as.character(phyloseq::sample_data(ps2_glom)[[var1_name]][keep_cols])) # as character needed, or all levels of the factor will be included (including levels not represented)
+        if (length(var1table) < 2 ) {
+          subgrp_effects_error_msgs[[taxon_level]] <<- paste0(subgrp_effects_error_msgs[[taxon_level]],
+                        "\n\ncomputing ", var1_name, " contrasts at ", var2_name, " values (contrast ",
+                        contrast[1], ":", contrast[2], "-", contrast[3], " at ", var2_name, " = ", var2_level,
+                        "): < 2 levels of ", contrast[1], " to be fitted -> skipping DA analysis\n")
+          next
+        } else if (min(var1table) < 2) {
+          subgrp_effects_error_msgs[[taxon_level]] <<- paste0(subgrp_effects_error_msgs[[taxon_level]],
+                        "\n\ncomputing ", var1_name, " contrasts at ", var2_name, " values (contrast ",
+                        contrast[1], ":", contrast[2], "-", contrast[3], " at ", var2_name, " = ", var2_level,
+                        "): < insufficient samples present to be fitted on one of the levels -> skipping DA analysis\n")
+          next
+        } else {
+          subgrp_effects_error_msgs[[taxon_level]] <<- paste0(subgrp_effects_error_msgs[[taxon_level]],
+                        "\n\ncomputing ", var1_name, " contrasts at ", var2_name, " values (contrast ",
+                        contrast[1], ":", contrast[2], "-", contrast[3], " at ", var2_name, " = ", var2_level,
+                        "): ", length(keep_cols), " samples, with at least 2 samples per level of ", contrast[1], ", ok\n")
+        }
+
+        nsubj <- length(unique(as.character(phyloseq::sample_data(ps2_glom)[[params_varsubj]])[keep_cols]))
+        min_subj_count <- params_subj_thresh * nsubj
+        keep_row_minsubj <- apply(t(phyloseq::otu_table(ps2_glom)@.Data)[,keep_cols, drop = FALSE], 1,
+                                  function(x,
+                                           min_subjs = min_subj_count,
+                                           subj_vec = as.character(phyloseq::sample_data(ps2_glom)[[params_varsubj]])[keep_cols]) { # subj vec may have dups, ok
+                                      length(unique(subj_vec[which(x > 0)])) >= min_subjs
+                                  }) # a vector of TRUE/FALSE
+        subgrp_effects_error_msgs[[taxon_level]] <<- paste0(subgrp_effects_error_msgs[[taxon_level]],
+                        "\n\ncomputing ", var1_name, " contrasts at ", var2_name, " values (contrast ",
+                        contrast[1], ":", contrast[2], "-", contrast[3], " at ", var2_name, " = ", var2_level,
+                        "): in ", length(keep_cols), " samples with relevant metadata, ",
+                        length(which(keep_row_minsubj)), " of ", phyloseq::ntaxa(ps2_glom),
+                        " taxa have at least ", min_subj_count, " ", params_varsubj,
+                        "s (= user-spec minimum fraction ", params_subj_thresh,
+                        " x ", nsubj, " ", params_varsubj,"s)")
+        if (length(which(keep_row_minsubj)) <= 4) {
+          subgrp_effects_error_msgs[[taxon_level]] <<- paste0(subgrp_effects_error_msgs[[taxon_level]],
+                            " -> skipping DA analysis\n")
+          next
+        } else {
+          subgrp_effects_error_msgs[[taxon_level]] <<- paste0(subgrp_effects_error_msgs[[taxon_level]], ", ok\n")
+        }
+
+        keep_rows_minsamplescov <- rowSums(t(phyloseq::otu_table(ps2_glom)@.Data)[, keep_cols, drop = FALSE] >= params_asv_min_depth) >= length(keep_cols)*params_asv_min_frac_samples
+        subgrp_effects_error_msgs[[taxon_level]] <<- paste0(subgrp_effects_error_msgs[[taxon_level]],
+                      "\n\ncomputing ", var1_name, " contrasts at ", var2_name, " values (contrast ",
+                      contrast[1], ":", contrast[2], "-", contrast[3], " at ", var2_name, " = ", var2_level,
+                      "): in ", length(keep_cols), " samples with relevant metadata, ",
+                      length(which(keep_rows_minsamplescov)), " of ", phyloseq::ntaxa(ps2_glom),
+                      " taxa have at least ", params_asv_min_depth,
+                      " (user-spec minimum) ASV counts in at least ",
+                      (length(keep_cols)*params_asv_min_frac_samples),
+                      " samples (= user-spec minimum fraction ", params_asv_min_frac_samples,
+                      " x ", length(keep_cols), " relevant samples)")
+        if (length(which(keep_rows_minsamplescov)) <= 4) {
+          subgrp_effects_error_msgs[[taxon_level]] <<- paste0(subgrp_effects_error_msgs[[taxon_level]],
+                            " -> skipping DA analysis\n")
+          next
+        } else {
+          subgrp_effects_error_msgs[[taxon_level]] <<- paste0(subgrp_effects_error_msgs[[taxon_level]], ", ok\n")
+        }
+
+        keep_rows <- which(keep_row_minsubj & keep_rows_minsamplescov) # apply these just when requesting results
+        if (length(keep_rows) <= 4) {
+          subgrp_effects_error_msgs[[taxon_level]] <<- paste0(subgrp_effects_error_msgs[[taxon_level]],
+                            "\n\ncomputing ", var1_name, " contrasts at ", var2_name, " values (contrast ",
+                            contrast[1], ":", contrast[2], "-", contrast[3], " at ", var2_name, " = ", var2_level,
+                            "): <= 4 taxa have subject count >= minimum AND >= minimum sample count ",
+                            "with at least minimum ASV count -> skipping DA analysis\n")
+          next
+        }
+
+        ps2_glom_tmp <- phyloseq::prune_samples(1:nsamples(ps2_glom) %in% keep_cols, ps2_glom)
+        ps2_glom_keep <- phyloseq::prune_taxa(1:ntaxa(ps2_glom) %in% keep_rows, ps2_glom_tmp)
+        mat2_tmp     <-     mat2[keep_rows, keep_cols, drop = FALSE] # local copy of normalised counts matrix
+        mat2_raw_tmp <- mat2_raw[keep_rows, keep_cols, drop = FALSE] # data with original outliers
+
+        tax_mtx_tmp <- tax_mtx[keep_rows, , drop = FALSE] # local copy
+        tax_extra <- matrix(rep("root", 2*nrow(tax_mtx_tmp)), ncol = 2)
+        colnames(tax_extra) <- c("root0", "root1")
+        tax_mtx_tmp <- cbind(tax_extra, tax_mtx_tmp)
+
+        ntaxa_pre <- length(keep_rows)
+        res <- get_multi_da_results(ps2_glom_keep, interaction_name = NULL, contrast = contrast, deseq_formula = paste0("~",contrast[1]), ancom_formula = contrast[1]) # deseq_formula expects tilde, ancom_formula does not; both are text
+        ntaxa_post <- nrow(res)
+
+        subgrp_effects_error_msgs[[taxon_level]] <<- paste0(subgrp_effects_error_msgs[[taxon_level]],
+                          "\n\ncomputing ", var1_name, " contrasts at ", var2_name, " values (contrast ",
+                          contrast[1], ":", contrast[2], "-", contrast[3], " at ", var2_name, " = ", var2_level,
+                          "): ")
+
+        if (ntaxa_post <= 4) { # too few taxa, skip DA analysis
+          subgrp_effects_error_msgs[[taxon_level]] <<- paste0(subgrp_effects_error_msgs[[taxon_level]],
+                          "<= 4 taxa have been fitted by all DA analysis softwares -> skipping DA analysis\n")
+          next
+        } else {
+          subgrp_effects_error_msgs[[taxon_level]] <<- paste0(subgrp_effects_error_msgs[[taxon_level]],
+                            "in DA model fits, ", ntaxa_post, " of ", ntaxa_pre,
+                            " taxa converged\n")
+          subgrp_contrasts_p_qc[[paste0(c(taxon_level, contrast), collapse = " ")]] <<- as(res, "data.frame") # store for qc analysis later
+        }
+
+        mat2_tmp <- mat2_tmp[res$which_fit_success,]
+        mat2_raw_tmp <- mat2_raw_tmp[res$which_fit_success,]
+        tax_mtx_tmp <- tax_mtx_tmp[res$which_fit_success,]
+        ps2_glom_keep <- phyloseq::prune_taxa(1:ntaxa(ps2_glom_keep) %in% res$which_fit_success, ps2_glom_keep)
+
+        taxa_for_labels <- colnames(tax_mtx_tmp)[(ncol(tax_mtx_tmp)-2):ncol(tax_mtx_tmp)] # 3 labels
+
+        res <- cbind(data.frame(tax_mtx_tmp), as(res, "data.frame"))
+        res <- data.frame(asv = rownames(res),
+                    contrast = paste0(var1_name,", ",contrast[2]," vs ",contrast[3]),
+                    res,
+                    stringsAsFactors = FALSE)
+
+        res$pdeseq[which(is.na(res$pdeseq))] <- 1
+        res$fdrdeseq[which(is.na(res$fdrdeseq))] <- 1
+
+        fdr_cutoff <- if (min(res$fdrdeseq) > params_fdr_thresh) -1 else params_fdr_thresh
+        res$sig <- "ns"
+        res$sig[which(res$fdrdeseq < fdr_cutoff & res$lfcdeseq < 0)] <- "dn"
+        res$sig[which(res$fdrdeseq < fdr_cutoff & res$lfcdeseq > 0)] <- "up"
+        sig <- subset(res, fdrdeseq<fdr_cutoff)
+        nonsig <- subset(res, fdrdeseq>=fdr_cutoff)
+        rownames(sig) <- NULL
+        sheet_name <- paste0(taxon_level, " ", contrast[2],"-",contrast[3], " ",
+                             var2_name, " ", var2_level)
+        sheet_name <- substr(sheet_name, 1, 31)
+        diff_abund_xls_sheets[["subgroup_contrasts"]][[sheet_name]] <<- res
+
+        p_rank <- min(rank(res$pdeseq)[which(res$fdrdeseq >= fdr_cutoff)])-0.5 # midway between rank satisfying padj criterion and not satisfying it
+        p_cutoff_plot <- fdr_cutoff * p_rank / nrow(res) # comes from Qcutoff = Pcutoff / (Pcutoffrank/num_rows)
+
+        max_text_sz <- 6/(max(nchar(res[,colour_col]))/10)
+        max_text_sz <- if (max_text_sz > 6) 6 else max_text_sz
+
+        p1 <- ggplot() +
+          {if (length(unique(res[,colour_col])) == nrow(res)) geom_point(data = res, mapping = aes(x=lfcdeseq, y=-log10(pdeseq),
+                              color=!!sym(colour_col)), shape = 16, size = 0.3) else
+                  geom_point_rast(data = res, mapping = aes(x=lfcdeseq, y=-log10(pdeseq),
+                              color=!!sym(colour_col)), shape = 16, size = 0.3)} +
+          {if (nrow(sig) > 0) geom_hline(yintercept = -log10(p_cutoff_plot), linetype = "dashed",
+                     color = "black", linewidth = 0.17)} +
+          annotate(geom="text", x = sum(range(res$lfcdeseq)/2),
+                   y = max(-log10(res$pdeseq))*1.1, label = plot_title, size = 2.667) +
+          {if (nrow(sig) > 0)
+                 geom_point(data = sig,
+                            mapping = aes(x = lfcdeseq, y = -log10(pdeseq),
+                                          color = !!sym(colour_col),
+                                          label = !!sym(taxa_for_labels[2]),
+                                          label2 = !!sym(taxa_for_labels[3]),
+                                          label3 = log2FCd_pd,
+                                          label4 = log2FCa_pa),
+                            shape = 16, size = 0.3)
+            } +
+          scale_x_continuous(expand = expansion(c(0.05,0.05))) +
+          scale_y_continuous(limits = c(0,1.2*max(-log10(res$pdeseq))), expand = expansion(c(0,0))) +
+          theme_classic(base_size = 12) +
+          theme(legend.text = element_text(size = max_text_sz),
+                legend.spacing.y = unit(1, "mm"),
+                legend.key.size = unit(1, "mm"),
+                legend.position="right") +
+          scale_color_manual(values = volcano_colours) +
+          xlab("log2(Fold Change)") +
+          ylab("-log10(p)") +
+          guides(colour = guide_legend(ncol = 1))
+
+        subgrp_effects_volcano_figs[[taxon_level]][[paste0(taxa_for_labels[3], "_", plot_title)]] <<- p1
+
+        for (l in 1:nrow(res)) {
+          tmp1 <- data.frame(log_count_rm_batch = mat2_raw_tmp[l, ,drop = TRUE])
+          tmp1 <- cbind(tmp1,
+                        varsubj = phyloseq::sample_data(ps2_glom_keep)[[params_varsubj]],
+                        var1 = factor(phyloseq::sample_data(ps2_glom_keep)[[var1_name]]),
+                        var2 = factor(phyloseq::sample_data(ps2_glom_keep)[[var2_name]]),
+                        alpha = ifelse(params_plot_outlier_corr == "true", 0.3, 0))
+          tmp2 <- data.frame(log_count_rm_batch = mat2_tmp[l, ,drop = TRUE])
+          tmp2 <- cbind(tmp2,
+                        varsubj = phyloseq::sample_data(ps2_glom_keep)[[params_varsubj]],
+                        var1 = factor(phyloseq::sample_data(ps2_glom_keep)[[var1_name]]),
+                        var2 = factor(phyloseq::sample_data(ps2_glom_keep)[[var2_name]]),
+                        alpha = 1)
+          tmp <- rbind(tmp1, tmp2) # tmp2, outlier-replaced values with higher opacity, last to be plotted
+
+          std_aov_table <- summary(aov(log_count_rm_batch ~ var1, data = tmp2))[[1]]
+          pF <- std_aov_table["var1","Pr(>FALSE)"]
+
+          tfl_ltr1 <- substr(taxa_for_labels, 1, 1) # first letters of taxa_for_labels
+          tax_name <- paste0(tfl_ltr1[1], ":", tax_mtx_tmp[l,ncol(tax_mtx_tmp)-2], " ",
+                             tfl_ltr1[2], ":", tax_mtx_tmp[l,ncol(tax_mtx_tmp)-1], " ",
+                             tfl_ltr1[3], ":", tax_mtx_tmp[l,ncol(tax_mtx_tmp)])
+          sig_stars <- if (res$fdrdeseq[l] < 0.05) "**" else if (res$fdrdeseq[l] < 0.25) "*" else ""
+          plot_subtitle <- paste0("tx: ", tax_name, "\nDESeq: l2FC:", signif(res$lfcdeseq[l], 3), #" lfcSE:", signif(res$lfcSE[l], 3),
+                           " p:", signif(res$pdeseq[l], 2), " fdr:", signif(res$fdrdeseq[l], 2), " ", sig_stars,
+                           "\nANCOM: l2FC:", signif(res$lfcancom[l], 3), " p:", signif(res$pancom[l], 2), " q:", signif(res$qancom[l], 2),
+                           "\nAOV p:", signif(pF, 2), "\n") # include Paov to check DESeq's result
+          p <- ggplot(tmp, aes(x = var1, y = log_count_rm_batch, color = varsubj, alpha = alpha)) +
+              geom_point(position = position_jitterdodge()) + #, color = plot_colour) +
+              scale_color_brewer(palette="Spectral") +
+              scale_alpha_identity() +
+              theme_classic(base_size = 8) +
+              theme(plot.subtitle = element_text(size = 6)) +
+              labs(title = plot_title, subtitle = plot_subtitle) + xlab(var1_name) + ylab("log2 counts, VSTr") # +
+          dotplot_name <- paste0(res$pdeseq[l], " ", var1_levels[i], " ", var1_levels[j], " ", var2_levels[k], " line", l) # line l here, because there may be multiple amplicons assigned to same species, and we do not overwrite; include pval so we can sort by most sig
+          subgrp_effects_dotplot_figs[[taxon_level]][[dotplot_name]] <<- p
+        }
+      }
+    }
+  }
+}
+```

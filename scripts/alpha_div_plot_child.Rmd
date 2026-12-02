@@ -1,0 +1,62 @@
+#### `r div_measure`
+
+```{r render-alpha-diversity-plots, fig.width=10, fig.height=5 * ceiling(max(1, length(fig_list)) / 2), results='asis', warning=FALSE, message=FALSE, echo=FALSE}
+required_objects <- c(
+  "div_measure", "fig_list", "alpha_div_analysis_pdf"
+)
+missing_objects <- required_objects[
+  !vapply(required_objects, exists, logical(1), inherits = TRUE)
+]
+if (length(missing_objects)) {
+  stop(
+    "alpha_div_plot_child.Rmd requires the following parent objects: ",
+    paste(missing_objects, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+if (length(div_measure) != 1L || is.na(div_measure) ||
+    !nzchar(as.character(div_measure))) {
+  stop("div_measure must be one non-empty value.", call. = FALSE)
+}
+if (!is.list(fig_list) || !length(fig_list)) {
+  stop("fig_list must be a non-empty list of alpha-diversity plots.", call. = FALSE)
+}
+valid_plot <- vapply(
+  fig_list,
+  function(plot_object) {
+    inherits(plot_object, c("ggplot", "grob", "gtable", "ggarrange"))
+  },
+  logical(1)
+)
+if (!all(valid_plot)) {
+  stop(
+    "fig_list contains unsupported plot objects at position(s): ",
+    paste(which(!valid_plot), collapse = ", "),
+    call. = FALSE
+  )
+}
+if (length(alpha_div_analysis_pdf) != 1L ||
+    is.na(alpha_div_analysis_pdf) ||
+    !nzchar(as.character(alpha_div_analysis_pdf))) {
+  stop("alpha_div_analysis_pdf must be one non-empty path.", call. = FALSE)
+}
+
+number_of_columns <- min(2L, length(fig_list))
+number_of_rows <- ceiling(length(fig_list) / number_of_columns)
+alpha_diversity_panel <- ggpubr::ggarrange(
+  plotlist = fig_list,
+  nrow = number_of_rows,
+  ncol = number_of_columns,
+  labels = "AUTO"
+)
+print(alpha_diversity_panel)
+```
+
+```{r alpha-diversity-output-note, results='asis', echo=FALSE}
+cat(
+  "See supplementary PDF `", basename(alpha_div_analysis_pdf),
+  "` and the accompanying table in `3_alpha_diversity_table.txt`.\n",
+  sep = ""
+)
+```

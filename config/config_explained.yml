@@ -1,0 +1,126 @@
+# Microbial-community pipeline example configuration (YAML/Snakemake format)
+# usage:
+# $ module load snakemake # or, if running from a conda environment, conda activate <env-name>
+# $ snakemake --cluster "sbatch --partition={resources.queue} --cpus-per-task={resources.threads} --mem={resources.mem_mb}" --jobs 10 --printshellcmds -s /path/to/snake_16s.py --configfile /path/to/config_explained.yml
+# NOTE: The snakemake process is lightweight and correctly orders submission of subproceses. Also, since processes are submitted from login node, directories referred to in the snake script are as expected (unaffected by slurm).
+# NOTE: this snakemake pipeline requires snakemake to be executed at the command line of a login node in the scripts directory only. scripts and projects directories must exist within the same parent directory.
+
+#
+# Values below retain the supplied Snakemake-era example. Paths may be absolute,
+# relative to the Snakemake launch directory, or begin with ~ where supported.
+
+# --- Project and file discovery ----------------------------------------------
+project_dir: "~/PROJNAME" # Project root containing data and results subdirectories.
+project: "PROJNAME" # Display name used in generated reports.
+sample_metadata_csvfile: "../projects/PROJNAME/data/metadata.csv" # CSV or TSV metadata.
+analysis_suffix: "_test" # Tag for copied inputs and analysis result directories; may be empty.
+fastq_name_match1: "R" # Pattern immediately before the read number in merged-folder FASTQ names.
+fastq_name_match2: "" # Pattern immediately after the read number.
+
+# --- Legacy/experimental pre-processing settings -----------------------------
+# Retained for compatibility with the earlier Snakemake implementation. Superseded by adapter and primer sequences
+hard_clip_primer_len: 0
+do_qc: 0 # 0: skip legacy QC; 1: initial QC only; 2: QC, trimming, then follow-up QC.
+win_sz: 20
+win_ave_qual_thresh: 0
+min_ave_qual_thresh: 0
+min_combi_len: 380
+
+# --- Primer and adapter removal ----------------------------------------------
+# Set clip values to -1 for sequence-based removal. Non-negative values hard-
+# clip the stated number of bases and supersede adapter/primer sequence matching.
+# set clip lengths to -1 to use adapter and primer sequences; setting clip lengths 0+ causes adapter_r* and primer_r* and trim_n to be ignored
+# clip lengths are 20 (R1) and 18 (R2) for V1,V2 primers
+# or 17 (R1) and 21 (R2) for V3,V4
+# or 15 (R1) and 20 (R2) for archaea
+# or 22 (R1) and 10 (R2) for fungi
+clip5_r1: -1
+clip5_r2: -1
+adapter_r1: "TCGTCGGCAGCGTCAGATGTGTATAAGAGACAG"
+adapter_r2: "GTCTCGTGGGCTCGGAGATGTGTATAAGAGACAG"
+primer_r1: "AGMGTTYGATYMTGGCTCAG" # V1V2 primers (bacterial samples)
+primer_r2: "GCTGCCTCCCGTAGGAGT"
+#primer_r1: "CCTACGGGNGGCWGCAG" # V3V4 primers
+#primer_r2: "GACTACHVGGGTATCTAATCC"
+#primer_r1: "CAGCMGCCGCGGTAA" # primers for archaea
+#primer_r2: "GGACTACVSGGGTATCTAAT"
+#primer_r1: "CTTGGTCATTTAGAGGAAGTAA" # fungal ITS primers
+#primer_r2: "GCTGCGTTCTTCATCGATGC"
+trim_n: "--trim-n" # Either --trim-n or an empty string. option supplied to cutadapt
+
+# --- DADA2 filtering ----------------------------------------------------------
+data_to_analyse: "trimmed" # raw, pretrimmed, trimmed, or none (QC only).
+read1_trunc_len: 250 # the length at which Q drops below 30
+read2_trunc_len: 250
+max_exp_errors_per_read1: 2 # default Inf
+max_exp_errors_per_read2: 2
+min_amplicon_length: 250
+max_amplicon_length: 500
+trunc_q_read1: 2 # rarely used: clip at first occurrence of this quality (default 2)
+trunc_q_read2: 2
+
+# --- Taxonomic assignment ----------------------------------------------------
+genus_db: "/silva_db/silva_nr_v138_train_set.fa.gz"
+species_db: "/silva_db/silva_species_assignment_v138.fa.gz"
+taxon_levels: "Kingdom,Phylum,Class,Order,Family,Genus,Species"
+
+#genus_db: "/pr2_euk_db/pr2_version_5.0.0_SSU_dada2.fasta.gz" # v5.0.0 updated to 20230515, has Diversispora(ceae)
+#species_db: ""
+#taxon_levels: "Domain,Supergroup,Division,Subdivision,Class,Order,Family,Genus,Species"
+# from online post by PR2, see https://pr2-database.org/documentation/pr2-taxonomy-9-levels/
+# ascertained for fungi from searches of individual taxa names, TAXON_LEVELS="Superkingdom,Clade1,Clade2,Kingdom,Phylum,Subphylum,Class,Genus,Species"
+
+# for fungal ITS sequences
+#GENUS_DB="/unite_fungi_db/unite_04.04.2024_dev_dada2.fasta.gz"
+#SPECIES_DB=""
+#TAXON_LEVELS="Kingdom,Phylum,Class,Order,Family,Genus,Species"
+
+# for eukaryote 12s mitochondrial DNA
+#GENUS_DB="/midori_euk_db/MIDORI2_UNIQ_NUC_GB268_srRNA_DADA2.fasta.gz"
+#SPECIES_DB=""
+#TAXON_LEVELS="Kingdom,Phylum,Class,Order,Family,Genus,Species"
+
+# Criteria run from left to right. Use ';' between criteria, _IS_ or _NOT_
+# between rank and action, and ',' between multiple taxa.
+taxon_filter_string: "Kingdom_IS_Bacteria;Phylum_NOT_Cyanobacteria/Chloroplast;Class_NOT_Chloroplast;Family_NOT_Mitochondria"
+# for archaea, keep bacteria in case archaea counts are low
+#taxon_filter_string: "Kingdom_IS_Bacteria,Archaea;Phylum_NOT_Cyanobacteria/Chloroplast;Class_NOT_Chloroplast;Family_NOT_Mitochondria"
+# for fungi:
+#taxon_filter_string: "Kingdom_IS_Fungi
+
+# --- Experimental design -----------------------------------------------------
+var1: "main_var_name"
+var1_levels:
+  - "Control"
+  - "level2"
+  - "level3"
+# var2_levels will be converted to character. First level is control
+# if var2 != "", all levels must be present more than once (for fungi, make positive control first level?)
+# if var2 == "", include one level here as empty string ""
+var2: "second_var_name"
+var2_levels:
+  - 1
+  - 2
+varsubj: "subject" # Empty means samples are treated as independent.
+subj_thresh: 0.25
+varbiolrep: "subject" # Empty disables technical-replicate merging.
+sample_remove:
+  # these are sample names from the first col of metadata
+  - "H2O-16S"
+  - "removed_sample2"
+  - "removed_sample3"
+pos_control_names:
+  - "" # Snakemake requires at least one item in a list; use one bacterial Zymo/ATCC 16S control at most.
+
+# --- Diversity and differential abundance -----------------------------------
+alpha_div_measures:
+  - "Observed"
+  - "Shannon"
+  - "InvSimpson"
+asv_min_depth: 20
+asv_min_frac_samples: 0.5
+clean_sample_mincount: 500
+top_n_genera: 30
+fdr_thresh: 0.25
+plot_outlier_corr: "false" # "true" means include count data without DESeq2 outlier correction in graphs
+do_diff_abund: "true" # "false" stops analysis before diff abund analysis.

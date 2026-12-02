@@ -1,0 +1,155 @@
+### `r taxon_level`
+
+#### Volcano plots
+
+```{r prepare-direct-contrast-volcanos, include=FALSE}
+required_objects <- c(
+  "taxon_level", "volcano_figs", "dotplot_figs", "supp_filenames",
+  "error_msgs", "params_plot_outlier_corr"
+)
+missing_objects <- required_objects[
+  !vapply(required_objects, exists, logical(1), inherits = TRUE)
+]
+if (length(missing_objects)) {
+  stop(
+    "direct_contrast_plot_child.Rmd requires the following parent objects: ",
+    paste(missing_objects, collapse = ", "),
+    call. = FALSE
+  )
+}
+if (length(taxon_level) != 1L || is.na(taxon_level) || !nzchar(taxon_level)) {
+  stop("taxon_level must be one non-empty value.", call. = FALSE)
+}
+if (!is.list(volcano_figs) || is.null(names(volcano_figs)) ||
+    !taxon_level %in% names(volcano_figs)) {
+  stop("volcano_figs must contain a named entry for taxon_level.", call. = FALSE)
+}
+if (!is.list(dotplot_figs) || is.null(names(dotplot_figs)) ||
+    !taxon_level %in% names(dotplot_figs)) {
+  stop("dotplot_figs must contain a named entry for taxon_level.", call. = FALSE)
+}
+if (!requireNamespace("plotly", quietly = TRUE)) {
+  stop("The plotly package is required for interactive volcano plots.", call. = FALSE)
+}
+
+volcano_plots <- volcano_figs[[taxon_level]]
+if (is.null(volcano_plots)) volcano_plots <- list()
+if (!is.list(volcano_plots)) stop("The taxon-level volcano collection must be a list.", call. = FALSE)
+valid_volcano <- vapply(volcano_plots, inherits, logical(1), what = "ggplot")
+if (!all(valid_volcano)) {
+  stop("Unsupported volcano plots at position(s): ", paste(which(!valid_volcano), collapse = ", "), call. = FALSE)
+}
+
+volcano_widgets <- lapply(volcano_plots, function(plot_object) {
+  plotly::ggplotly(
+    plot_object +
+      ggplot2::labs(title = NULL) +
+      ggplot2::theme(
+        legend.position = "none",
+        plot.margin = grid::unit(c(0, 0, 0, 0), "mm"),
+        plot.title = ggplot2::element_blank()
+      ),
+    tooltip = c("label", "label2", "label3", "label4")
+  ) |>
+    plotly::layout(
+      xaxis = list(
+        tickfont = list(size = 8),
+        title = list(font = list(size = 12), standoff = 2),
+        automargin = TRUE
+      ),
+      yaxis = list(
+        tickfont = list(size = 8),
+        title = list(font = list(size = 12), standoff = 2),
+        automargin = TRUE
+      ),
+      showlegend = FALSE
+    )
+})
+n_plotly_rows <- if (length(volcano_widgets)) ceiling(length(volcano_widgets) / 4) else 0L
+```
+
+```{r render-direct-contrast-volcanos, fig.width=10, fig.height=max(2.5, 2.5 * n_plotly_rows + 0.05), results='asis', warning=FALSE, message=FALSE, echo=FALSE, eval=(n_plotly_rows > 0)}
+# plotly::subplot has known layout limitations for incomplete final rows. Padding
+# with blank widgets creates a regular four-column grid without changing data.
+padded_widgets <- volcano_widgets
+required_slots <- n_plotly_rows * 4L
+if (length(padded_widgets) < required_slots) {
+  blank_widget <- plotly::plot_ly() |>
+    plotly::layout(
+      xaxis = list(visible = FALSE),
+      yaxis = list(visible = FALSE),
+      showlegend = FALSE
+    )
+  padded_widgets <- c(
+    padded_widgets,
+    rep(list(blank_widget), required_slots - length(padded_widgets))
+  )
+}
+volcano_grid <- plotly::subplot(
+  padded_widgets,
+  nrows = n_plotly_rows,
+  margin = c(0.03, 0.01, 0.02, max(0.01, 0.12 / n_plotly_rows)),
+  titleX = TRUE,
+  titleY = TRUE,
+  shareX = FALSE,
+  shareY = FALSE,
+  heights = rep(1 / n_plotly_rows, n_plotly_rows)
+)
+print(volcano_grid)
+```
+
+`r if (!length(volcano_widgets)) "No volcano plots were available for this taxonomic level."`
+
+#### Most-significant findings
+
+The count displays use DESeq2-normalised values after variance-stabilising transformation and, where configured, adjustment for the subject or batch term. DESeq2 identifies influential observations with Cook's distance during model fitting. `r if (params_plot_outlier_corr == "true") "Semi-transparent points show the corresponding values before DESeq2 outlier replacement." else ""`
+
+```{r prepare-direct-contrast-dotplots, include=FALSE}
+dotplot_collection <- dotplot_figs[[taxon_level]]
+if (is.null(dotplot_collection)) dotplot_collection <- list()
+if (!is.list(dotplot_collection)) stop("The taxon-level dotplot collection must be a list.", call. = FALSE)
+number_of_dotplots <- min(20L, length(dotplot_collection))
+significant_plots <- if (number_of_dotplots) {
+  dotplot_collection[seq_len(number_of_dotplots)]
+} else {
+  list()
+}
+valid_dotplot <- vapply(
+  significant_plots,
+  function(plot_object) inherits(plot_object, c("ggplot", "grob", "gtable", "ggarrange")),
+  logical(1)
+)
+if (!all(valid_dotplot)) {
+  stop("Unsupported count plots at position(s): ", paste(which(!valid_dotplot), collapse = ", "), call. = FALSE)
+}
+number_of_dotplot_rows <- if (number_of_dotplots) ceiling(number_of_dotplots / 4) else 0L
+```
+
+```{r render-direct-contrast-dotplots, fig.width=10, fig.height=max(2.5, 2.5 * number_of_dotplot_rows + 0.05), warning=FALSE, message=FALSE, echo=FALSE, eval=(number_of_dotplot_rows > 0)}
+count_panel <- ggpubr::ggarrange(
+  plotlist = significant_plots,
+  nrow = number_of_dotplot_rows,
+  ncol = 4,
+  labels = "AUTO"
+)
+print(count_panel)
+```
+
+`r if (!number_of_dotplots) "No count plots were available for this taxonomic level."`
+
+For the complete plot and result collections, including non-significant findings, see `r paste(supp_filenames, collapse = ", ")`.
+
+#### Status, warnings and errors
+
+```{r direct-contrast-status, results='asis', echo=FALSE}
+status_message <- if (
+  is.list(error_msgs) && taxon_level %in% names(error_msgs)
+) {
+  error_msgs[[taxon_level]]
+} else {
+  "No status message was recorded for this taxonomic level."
+}
+if (length(status_message) && !all(is.na(status_message))) {
+  cat(paste(as.character(status_message), collapse = "\n"), "\n")
+}
+```

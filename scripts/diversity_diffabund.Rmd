@@ -1,0 +1,1279 @@
+---
+title: "`r basename(params$proj_path)`: Community diversity and differential abundance"
+author: "`r params$proj_author`"
+date: "`r format(Sys.time(), '%Y-%m-%d %H:%M:%S')`"
+code_author: "Louie van de Lagemaat"
+output:
+  html_document:
+    theme: cerulean
+    toc: true
+    toc_depth: 2
+    toc_float: true
+    self_contained: false
+params:
+  proj_author: "Analyst"
+  threads: 1
+  analysis_suffix: ""
+  proj_path: "."
+  metadata_file: "metadata.csv"
+  var1: "main_var"
+  var1_levels: ["Control", "Test"]
+  var2: ""
+  var2_levels: []
+  varsubj: ""
+  varbiolrep: ""
+  subj_thresh: 0.25
+  sample_remove: []
+  asv_min_depth: 20
+  asv_min_frac_samples: 0.5
+  clean_sample_mincount: 500
+  top_n_genera: 30
+  fdr_thresh: 0.25
+  taxon_levels: "Kingdom,Phylum,Class,Order,Family,Genus,Species"
+  taxon_filters: "Kingdom_IS_Bacteria,Archaea;Phylum_NOT_Cyanobacteria/Chloroplast;Class_NOT_Chloroplast;Family_NOT_Mitochondria"
+  alpha_div_measures: ["Observed", "Shannon", "InvSimpson"]
+  plot_outlier_corr: "false"
+  do_diff_abund: "true"
+  rmd_dir: "."
+abstract: "Community analysis using phyloseq, vegan, DESeq2 and ANCOM-BC"
+---
+
+
+```{css, echo = FALSE}
+p {
+  margin-top: 0;
+  margin-bottom: 1em;
+}
+```
+
+
+## Overview
+
+Community diversity analysis was performed on `r params_var1` `r (ifelse(params_var2 != "", paste0("and ", params_var2), ""))` using _phyloseq_ (McMurdie and Holmes, PLoS ONE v8:e61217, 2013 [PMID: 23630581](https://pubmed.ncbi.nlm.nih.gov/23630581/) ) and _vegan_ (Oksanen et al., [GitHub](https://github.com/vegandevs/vegan) and [DOI](https://doi.org/10.32614/CRAN.package.vegan) ) packages in R. Sample `r params_var1` was characterised with respect to `r paste0(params_var1_levels, collapse = ' and ')`.
+`r ifelse(params_var2 == "", "", paste0("Sample ", params_var2, " was characterised at ", paste0(params_var2_levels, collapse = ' and '), "."))`
+`r ifelse(params_varsubj == "", "<br><br> A subject variable was not specified, so each sample was assumed to be from a different individual.","")`
+<br><br> In all aspects of the study, false discovery rate (FDR) of `r params_fdr_thresh` was considered significant and 0.05 was considered highly significant. Where more than `r params_top_n_genera` taxa were present at any taxon level, only `r params_top_n_genera` were considered. Taxon levels in the database were considered to be `r gsub(',', ', ', params_taxon_levels)`. <br><br> The analysis proceeded in several stages outlined below. These included quality control of the data, analysis of relative abundance and differential abundance for each taxon.
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  fig.keep = "high", fig.show = "asis", echo = FALSE, message = FALSE,
+  warning = NA, results = FALSE, fig.width = 6, fig.height = 6,
+  fig.path = "diversity_analysis_files/figure-html/"
+)
+knitr::opts_knit$set(
+  root.dir = ".",
+  base.dir = file.path(params_proj_path, "results", paste0("diversity_diffabund", params_analysis_suffix))
+)
+options(knitr.duplicate.label = "allow")
+
+required_parameter_names <- c(
+  "proj_author", "threads", "analysis_suffix", "proj_path", "metadata_file",
+  "var1", "var1_levels", "var2", "var2_levels", "varsubj", "varbiolrep",
+  "subj_thresh", "sample_remove", "asv_min_depth", "asv_min_frac_samples",
+  "clean_sample_mincount", "top_n_genera", "fdr_thresh", "taxon_levels",
+  "taxon_filters", "alpha_div_measures", "plot_outlier_corr",
+  "do_diff_abund", "rmd_dir"
+)
+missing_parameter_names <- setdiff(required_parameter_names, names(params))
+if (length(missing_parameter_names)) stop("Missing required parameters: ", paste(missing_parameter_names, collapse = ", "), call. = FALSE)
+for (parameter_name in required_parameter_names) {
+  assign(paste0("params_", parameter_name), params[[parameter_name]], envir = knitr::knit_global())
+}
+params_threads <- as.integer(params_threads)
+params_var1_levels <- as.character(params_var1_levels)
+params_var2_levels <- as.character(params_var2_levels)
+params_sample_remove <- as.character(params_sample_remove)
+params_subj_thresh <- as.numeric(params_subj_thresh)
+params_asv_min_depth <- as.numeric(params_asv_min_depth)
+params_asv_min_frac_samples <- as.numeric(params_asv_min_frac_samples)
+params_clean_sample_mincount <- as.numeric(params_clean_sample_mincount)
+params_top_n_genera <- as.integer(params_top_n_genera)
+params_fdr_thresh <- as.numeric(params_fdr_thresh)
+params_alpha_div_measures <- as.character(params_alpha_div_measures)
+params_plot_outlier_corr <- tolower(as.character(params_plot_outlier_corr))
+params_do_diff_abund <- tolower(as.character(params_do_diff_abund))
+taxon_levels <- trimws(strsplit(if (nzchar(params_taxon_levels)) params_taxon_levels else "Kingdom,Phylum,Class,Order,Family,Genus,Species", ",", fixed = TRUE)[[1]])
+if (!file.exists(params_metadata_file)) stop("Metadata file not found: ", params_metadata_file, call. = FALSE)
+if (!params_plot_outlier_corr %in% c("true", "false")) stop("plot_outlier_corr must be true or false.", call. = FALSE)
+if (!params_do_diff_abund %in% c("true", "false")) stop("do_diff_abund must be true or false.", call. = FALSE)
+if (params_asv_min_frac_samples < 0 || params_asv_min_frac_samples > 1 || params_subj_thresh < 0 || params_subj_thresh > 1) stop("Fraction thresholds must lie in [0,1].", call. = FALSE)
+
+required_packages <- c(
+  "phyloseq", "speedyseq", "dplyr", "tidyr", "ggplot2", "vegan",
+  "DESeq2", "openxlsx", "RColorBrewer", "ARTool", "ape", "plotly",
+  "ggpubr", "ggrastr", "pheatmap", "ggplotify", "ANCOMBC", "microbiome"
+)
+missing_packages <- required_packages[!vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_packages)) stop("Required packages are unavailable: ", paste(missing_packages, collapse = ", "), call. = FALSE)
+suppressPackageStartupMessages({
+  library(phyloseq); library(speedyseq); library(dplyr); library(tidyr)
+  library(ggplot2); library(vegan); library(DESeq2); library(openxlsx)
+  library(ANCOMBC); library(microbiome)
+})
+
+path <- normalizePath(params_proj_path, mustWork = TRUE)
+data_path <- file.path(path, "results", "dada2")
+out_path <- file.path(path, "results", paste0("diversity_diffabund", params_analysis_suffix))
+dir.create(out_path, recursive = TRUE, showWarnings = FALSE)
+analysis_parameters <- mget(ls(pattern = "^params_", envir = knitr::knit_global()), envir = knitr::knit_global())
+colour_seq <- c(RColorBrewer::brewer.pal(8, "Set1"), RColorBrewer::brewer.pal(12, "Paired"), RColorBrewer::brewer.pal(7, "Dark2"), RColorBrewer::brewer.pal(7, "Accent"))
+colfunc <- grDevices::colorRampPalette(c("brown", "darkorange3", "darkgoldenrod3", "darkolivegreen3", "cyan3", "blue2"))
+colfunc2 <- grDevices::colorRampPalette(c("orange", "#004080"))
+```
+```{r create phylo obj}
+seqtab.nochim <- readRDS(paste0(data_path, "/6_seqtab_nochim_raw.rds"))
+taxa <- as.matrix(read.table(paste0(data_path, "/9_taxa.txt"), header = T, stringsAsFactors = F))
+map <- read.table(params_metadata_file, sep = "\t", header=T, row.names=1, comment.char = "#") # Merge this with the phyloseq object
+if (ncol(map) < 2) { # try comma-sep
+  map <- read.table(params_metadata_file, sep = ",", header=T, row.names=1, comment.char = "#")
+}
+if (ncol(map) < 2) stop(paste0("ERROR: metadata in ", params_metadata_file, " has <2 cols, assuming tab or comma-sep"))
+map$sample_id <- rownames(map)
+
+mapf <- map
+if (params_varsubj == "") { # add a pseudosubject variable, use sample names as subjects.
+  mapf$pseudosubj <- make.unique(as.character(mapf$sample_id)) #paste0("subj",1:nrow(mapf))
+  params_varsubj <- "pseudosubj"
+}
+mapf[,params_varsubj] <- factor(mapf[,params_varsubj]) # ordering irrelevant
+if (params_var2 != "") {
+  mapf[,"ancom_group_var"] <- factor(paste0(mapf[, params_var1], "_", mapf[, params_var2]))
+  mapf[,params_var2] <- factor(mapf[,params_var2], levels = params_var2_levels)
+} else {
+  mapf[,"ancom_group_var"] <- factor(mapf[, params_var1])
+}
+mapf[,params_var1] <- factor(mapf[,params_var1], levels = as.character(params_var1_levels))
+if (params_varbiolrep == "") { # treat all samples as separate biol reps.
+  mapf <- mapf %>% mutate(biol_rep = if ("biol_rep" %in% names(.)) biol_rep else 1:nrow(.))
+} else {
+  mapf <- mapf %>% mutate(biol_rep = if ("biol_rep" %in% names(.)) biol_rep else !!sym(params_varbiolrep))
+}
+
+ps1 <- phyloseq(otu_table(seqtab.nochim, taxa_are_rows=FALSE), 
+                sample_data(mapf),
+                tax_table(taxa))
+ps1 <- ps1 %>% subset_samples(sample_sums(ps1) > 0) # prevent NaN errors later
+```
+
+---
+
+## Quality Control {.tabset}
+
+Several quality control checks were performed.
+1) sanity checks of variables present in the data object,
+2) measurements of counts (ASVs) per sample,
+3) read counts per `r paste0(params_var1, ifelse(params_var2 == "", "", paste0(", ", params_var2)))` and `r ifelse(params_varsubj == "", "sample", params_varsubj)`, and
+4) rarefaction analysis. Rarefaction analysis uses random sampling of successively larger numbers of ASVs from each sample, and full coverage of available taxa in a sample is demonstrated by plateauing of the number of ASVs observed at higher ASVs sampled.
+
+### Sanity checks
+<!--ensuring that ASV number, taxa number and metadata category numbers all match
+ Various other checks can be made on the data such as checking what the sample data variables are, the number of taxa and what the taxonomic ranks are
+-->
+```{r sanity check of phyloseq obj, results=TRUE}
+cat("Checks of the phyloseq dataset\nSample variables: ", sample_variables(ps1), "\nNumber of taxa: ", ntaxa(ps1), "\nTaxonomic rank names: ", rank_names(ps1), "\n")
+```
+
+<!-- # Data Assessment
+-->
+
+### ASVs per sample
+```{r seq depth by sample, fig.width=3, fig.height=2}
+summary(sample_sums(ps1))
+sample_sum_df <- data.frame(sum = sample_sums(ps1))
+ss.df <- merge(sample_sum_df, as.data.frame(sample_data(ps1)), by="row.names")
+
+p1 <- ggplot(ss.df, aes(x = sum)) + 
+  geom_histogram(fill = "#303030", col = NA, binwidth = 150) +
+  xlab("ASV counts") +
+  ylab("# of Samples") +
+  scale_x_continuous(expand = c(0,0)) +
+  scale_y_continuous(expand = c(0,0)) +
+  theme_classic(base_size = 8)
+print(p1)
+
+pdf(paste0(out_path, "/1_seq_depth_histo.pdf"), height = 50/25.4, width = 45/25.4)
+print(p1)
+dev.off()
+
+height_rows <- ceiling(length(unique(ss.df[,params_varsubj]))/10)
+height_mm <- 10+35*height_rows
+```
+<p>Figure QC1 - ASVs per sample. See supplementary pdf 1_seq_depth_histo.pdf</p>
+
+### Read counts per sample
+```{r seq depth by var2, fig.width=10, fig.height=height_mm/25.4}
+if (params_var2 == "") {
+  colour_var <- params_var1
+  colours_manual <- colfunc(length(params_var1_levels))
+  names(colours_manual) <- params_var1_levels
+} else {
+  colour_var <- params_var2
+  colours_manual <- colfunc(length(params_var2_levels))
+  names(colours_manual) <- params_var2_levels
+}
+p1 <- ggplot(ss.df, aes(x = !!sym(colour_var), y = sum, color = !!sym(colour_var))) +
+  geom_jitter(size = 2, alpha = 1) +
+  scale_y_log10() +
+  scale_color_manual(values = colours_manual) +
+  facet_wrap(as.formula(paste0("~",params_varsubj))) +
+  geom_hline(yintercept = 1000, lty = 2) +
+  theme_classic(base_size = 8) +
+  theme(legend.position = "none")
+print(p1)
+
+pdf(paste0(out_path, "/1_seq_depth_by_",params_var2,".pdf"), height = height_mm/25.4, width = 145/25.4)
+print(p1)
+dev.off()
+```
+<p>Figure QC2 - Read counts per sample. See supplementary pdf `r paste0("1_seq_depth_by_",params_var2,".pdf")`</p>
+
+### Rarefaction curves
+```{r rarefaction curves}
+ps1_otu_mtx <- otu_table(ps1)@.Data
+pdf(paste0(out_path, "/1_rarefaction_curves.pdf"), height = 145/25.4, width = 145/25.4)
+rarecurve(ps1_otu_mtx, col = "blue", step = 1000, cex = 0.5)
+dev.off()
+rarecurve(ps1_otu_mtx, col = "blue", step = 1000, cex = 0.5)
+```
+<p>Figure QC3 - Rarefaction curves. See supplementary pdf 1_rarefaction_curves.pdf</p>
+
+<!--
+-->
+```{r remove samples}
+if (length(grep("sample_id", colnames(sample_data(ps1)))) > 0) {
+  ps2 <- ps1 %>% subset_samples(! sample_id %in% params_sample_remove )
+} else {
+  ps2 <- ps1 %>% subset_samples(! rownames(sample_data(ps1)) %in% params_sample_remove )
+}
+
+nsamples(ps2)
+taxa_removal_msg <- ""
+```
+
+<!--
+-->
+```{r handle taxon NA}
+
+for (i in 2:length(taxon_levels)) {
+  prev_tx <- as.character(tax_table(ps2)[,taxon_levels[i-1]])
+  this_tx <- as.character(tax_table(ps2)[,taxon_levels[i]])
+
+  this_tx[which(is.na(this_tx))] <- paste0(prev_tx[which(is.na(this_tx))], "_sp.")
+  this_tx <- gsub("_sp._sp.$", "_sp.", this_tx)
+  if (tolower(taxon_levels[i]) == "species") {
+    ind <- grep(pattern = "_", x = this_tx, invert = T) # find existing species names, those that do not already contain an underscore
+    if (length(ind) > 0) {
+      this_tx[ind] <- paste0(prev_tx[ind], "_", this_tx[ind])
+    }
+  }
+  tax_table(ps2)[,i] <- this_tx
+
+}
+```
+
+### Taxon and sample removal, merging at species level
+<!--
+-->
+```{r clean taxa}
+
+taxon_filters_vec <- unlist(strsplit(params_taxon_filters, ";"))
+taxon_filters <- lapply(taxon_filters_vec, FUN = function(x) {
+  cond_char <- if (grepl("_IS_", x, fixed = T)) "_IS_" else "_NOT_"
+  head_tail <- unlist(strsplit(x, cond_char, fixed = T))
+  tail_vec <- unlist(strsplit(head_tail[2], ",", fixed = T))
+  return(list(t_level = head_tail[1], cond = cond_char, values = tail_vec))})
+
+ntaxa_pre <- ntaxa(ps2)
+for (cond in taxon_filters) { # absence of filters allowed
+  if (cond$cond == "_IS_") {
+    ps2 <- ps2 %>% subset_taxa(eval(as.name(cond$t_level)) %in% c(cond$values))
+  } else {
+    ps2 <- ps2 %>% subset_taxa(!(eval(as.name(cond$t_level)) %in% c(cond$values)))
+  }
+}
+ntaxa_post <- ntaxa(ps2)
+taxa_removal_msg <- paste0((ntaxa_pre-ntaxa_post), " taxa were removed by the filter ", params_taxon_filters, ", leaving ", ntaxa_post, " taxa.")
+cat("\n\n", taxa_removal_msg, "\n")
+out_df <- data.frame(ASV = colnames(otu_table(ps2)), data.frame(as(tax_table(ps2), "matrix")), t(as(otu_table(ps2), "matrix")), stringsAsFactors = F) # note, after tax_glom operates on object it can no longer be coerced directly to a data.frame. See https://github.com/joey711/phyloseq/issues/1218
+write.table(out_df, file = paste0(out_path,"/1_seqtab_nochim_counts.txt"), col.names = F, row.names = T, quote = F, sep = "\t")
+meta_df <- data.frame(sample_id = rownames(as(sample_data(ps2), "data.frame")), as(sample_data(ps2), "data.frame"), stringsAsFactors = F)
+write.table(meta_df, file = paste0(out_path,"/1_seqtab_sample_meta.txt"), col.names = NA, row.names = T, quote = F, sep = "\t")
+
+```
+`r taxa_removal_msg`
+Raw ASVs, taxonomy metadata and counts, can be found in supplementary file 1_seqtab_nochim_counts.txt.
+Accompanying sample metadata is found in supplementary file 1_seqtab_sample_meta.txt
+
+<!--
+-->
+```{r remove low count samples}
+nsamples_pre <- nsamples(ps2)
+ps2 <- ps2 %>%
+  subset_samples(sample_sums(ps2) >= params_clean_sample_mincount)
+nsamples_post <- nsamples(ps2)
+cat("\n\n",(nsamples_pre-nsamples_post), " sample(s) with < ", params_clean_sample_mincount," remaining counts were removed.\n\n")
+
+```
+`r (nsamples_pre-nsamples_post)` of `r nsamples_pre` samples with < `r params_clean_sample_mincount` remaining counts were removed.
+
+<!--
+-->
+```{r combine technical reps}
+nsamples_pre <- nsamples_post
+sample_data(ps2)[["uniq_biol_rep"]] <- paste(as.character(sample_data(ps2)[[params_var1]]),
+                                             as.character(sample_data(ps2)[[params_var2]]),
+                                             as.character(sample_data(ps2)[[params_varsubj]]),
+                                             as.character(sample_data(ps2)[["biol_rep"]]),
+                                             sep = "_")
+
+if (length(unique(sample_data(ps2)$uniq_biol_rep)) < nsamples(ps2)) {
+  tmp <- data.frame(sample_data(ps2))[,c("sample_id", "uniq_biol_rep")] %>% group_by(uniq_biol_rep) %>% mutate(sample_id = if_else(n() > 1, paste0(dplyr::first(sample_id), "m"), as.character(dplyr::first(sample_id)))) %>% ungroup()
+  sample_data(ps2)$sample_id <- tmp$sample_id
+}
+
+save.image(paste0(out_path, "/tmp_ra0.rda"))
+if (nsamples(ps2) > 1) ps2 <- merge_samples2(ps2, "uniq_biol_rep") # merge tech reps
+options(width = 200)
+
+nsamples_post <- nsamples(ps2)
+collapse_desc <- if (nsamples_pre == nsamples_post) "No technical replicates observed, so no collapsing was done." else paste0(nsamples_pre, " samples with technical replicates were collapsed into ", nsamples_post, " samples.")
+```
+`r collapse_desc`
+
+
+```{r preserve table with abundances}
+abs_abund_xls_sheets <- list()
+abs_abund_xls_sheets[["metadata"]] <- meta_df
+abs_abund_xls_sheets[["raw_asv_counts"]] <- out_df
+```
+
+```{r remove zero count ASVs}
+ntaxa_pre <- ntaxa(ps2)
+ps2 <- ps2 %>% subset_taxa(taxa_sums(ps2) > 0)
+ntaxa_post <- ntaxa(ps2)
+zero_count_asv_desc <- paste0((ntaxa_pre-ntaxa_post), " of ", ntaxa_pre, " original ASVs were removed because of zero counts after low-count sample removal.")
+```
+`r zero_count_asv_desc`
+
+```{r merge at species level}
+ps2_backup <- ps2
+ntaxa_pre <- ntaxa(ps2)
+taxon_level <- taxon_levels[length(taxon_levels)]
+ps2 <- ps2 %>% tax_glom(taxrank = taxon_level)
+ntaxa_post <- ntaxa(ps2)
+species_merge_desc <- paste0(ntaxa_pre, " original ASVs were merged into ", ntaxa_post, " taxa at ", taxon_level, " level.")
+```
+`r species_merge_desc`
+
+
+<!-- end tabbed section -->
+## {.unlisted .unnumbered}
+
+
+---
+
+## Data Analysis
+
+---
+
+## Analysis of Relative Abundance {.tabset}
+
+After quality control, analysis of taxon relative abundance took place at all levels of the taxonomy within each sample, plotted below.
+
+<!--
+-->
+```{r analyse taxa rel abund}
+num_samples_gt0 <- apply(X = otu_table(ps2),MARGIN = ifelse(taxa_are_rows(ps2), yes = 1, no = 2),FUN = function(x){sum(x > 0)}) # for each taxon, how many samples have >0 ASV count?
+
+num_samples_gt0_df <- data.frame(Prevalence = num_samples_gt0, TotalAbundance = taxa_sums(ps2), tax_table(ps2))
+
+
+ps2.ra <- transform_sample_counts(ps2, function(ASV) ASV/sum(ASV))
+
+ps2_gg_plots <- list()
+ps2_gg_heatmaps <- list()
+pdf(paste0(out_path, "/2_rel_abundance_by_taxon.pdf"), height = 50/25.4, width = (90+20+2*nsamples(ps2))/25.4) # pdf with un-faceted barplots, width 90(legend) + 20 (left axis) + 2*nsamples
+main_pdf_dev <- dev.list()["pdf"]
+main_pdf_dev_curr <- dev.cur()
+
+ra_xlsx <- list() # for rel abund data output to xlsx
+for (taxon in taxon_levels) {
+
+  ps2.ra.ag <- ps2.ra %>%
+    tax_glom(taxrank = taxon)
+  if (ntaxa(ps2.ra.ag) < 2) next # in case some taxa have single placeholder values
+  ps2_glom <- ps2.ra.ag %>% psmelt()
+
+  selected_cols <- c("sample_id", "Abundance", taxon, params_varsubj, params_var1, "description", "description2") # ps2_glom$description constructed below.
+  description_components <- c()
+  if (params_var2 %in% c("",params_varsubj)) {
+    ps2_glom$description <- paste(ps2_glom[,params_var1], ps2_glom[,"sample_id"], sep = "_")
+    ps2_glom$description2 <- paste(ps2_glom[,params_var1], ps2_glom[,"sample_id"], sep = "##")
+    description_components <- c(description_components, params_var1, "sample_id")
+    facets <- vars(!!sym(params_var1), !!sym(params_varsubj))
+  } else {
+    ps2_glom$description <- paste(ps2_glom[,params_var1], ps2_glom[,params_var2], sep = "_")
+    ps2_glom$description2 <- paste(ps2_glom[,params_var1], ps2_glom[,params_var2], sep = "##")
+    description_components <- c(description_components, params_var1,  params_var2)
+    if (params_varsubj != "") {
+      ps2_glom$description <- paste0(ps2_glom$description, "_", ps2_glom[,params_varsubj])
+      ps2_glom$description2 <- paste0(ps2_glom$description2, "##", ps2_glom[,params_varsubj])
+      description_components <- c(description_components, params_varsubj)
+    }
+    ps2_glom$description <- paste0(ps2_glom$description, "_", ps2_glom[,"sample_id"])
+    ps2_glom$description2 <- paste0(ps2_glom$description2, "##", ps2_glom[,"sample_id"])
+    description_components <- c(description_components, "sample_id")
+    facets <- vars(!!sym(params_var1), !!sym(params_var2), !!sym(params_varsubj))
+    selected_cols <- c(selected_cols, params_var2)
+  }
+
+  tax_abund_tbl <- sort(tapply(ps2_glom$Abundance, INDEX = ps2_glom[, taxon], FUN = sum), decreasing = T)
+  keep_names <- names(tax_abund_tbl)
+  title_abund_stmt <- ""
+  if (length(tax_abund_tbl) > params_top_n_genera) {
+    keep_names <- names(tax_abund_tbl)[1:params_top_n_genera]
+    ps2_glom[which(!ps2_glom[,taxon] %in% keep_names),taxon] <- "Other"
+    title_abund_stmt <- paste0(", top ", params_top_n_genera, " taxa")
+  }
+
+  ps2_glom[, taxon] <- unlist(lapply(ps2_glom[, taxon], function(x) if (nchar(x) > 31) paste0(substr(x,1,25), "...") else x))
+
+  abund_order <- F
+  if (abund_order) {
+    taxa_abund_sorted <- sort(tapply(ps2_glom[, "Abundance"], ps2_glom[, taxon], sum), decreasing = T)
+    all_taxa_sorted <- names(taxa_abund_sorted) # unique taxon names
+  } else {
+    all_taxa_sorted <- sort(unique(ps2_glom[, taxon])) # sort unique taxon names
+  }
+  other_taxa_idx <- which(all_taxa_sorted == "Other")
+  all_taxa_sorted <- if (length(other_taxa_idx) > 0) c("Other", all_taxa_sorted[-other_taxa_idx]) else all_taxa_sorted
+
+  taxcolors <- c()
+  if (all_taxa_sorted[1] == "Other") {
+    taxcolors <- "grey"
+    if (length(all_taxa_sorted) > 1) {
+      taxcolors <- c(taxcolors, colour_seq[1:(length(all_taxa_sorted)-1)])
+    }
+  } else {
+    taxcolors <- colour_seq[1:length(all_taxa_sorted)]
+  }
+  ps2_glom[, taxon] <- factor(ps2_glom[, taxon], levels = all_taxa_sorted) # factors in alpha order, except "other" as first level if present
+  names(taxcolors) <- all_taxa_sorted
+
+  tmp <- tapply(ps2_glom$Abundance, INDEX = ps2_glom$Sample, FUN = sum) # all 1.0
+  tmp <- tapply(ps2_glom$Abundance, INDEX = ps2_glom[, taxon], FUN = sum)
+  ps2_glom2 <- ps2_glom %>% dplyr::select(sample_id, Abundance, !!sym(taxon)) %>% group_by(sample_id, !!sym(taxon)) %>% mutate(Abundance = sum(Abundance)) %>% ungroup() %>% distinct() # distinct == unique
+
+  p1 <- ggplot(ps2_glom2, aes(x = sample_id, y = Abundance, fill = !!sym(taxon), label = sample_id, label1 = !!sym(taxon), label2 = Abundance)) +
+    geom_bar(stat = "identity", width=1) +
+    scale_y_continuous(expand = c(0,0)) +
+    scale_fill_manual(values = taxcolors) +
+    ylab(paste0(taxon,"\nAbundance")) +
+    theme_classic(base_size = 8) +
+    theme(axis.text.x = element_text(size = 4, hjust = 1, vjust = 1, angle = 70)) +
+    theme(axis.title.x = element_blank()) +
+    theme(legend.text = element_text(size = 6)) +
+    theme(legend.spacing = unit(1,"mm")) +
+    theme(legend.key.size = unit(3,"mm")) +
+    guides(fill = guide_legend(ncol = 3)) +
+    labs(title = paste0("Relative Abundance of ", taxon, title_abund_stmt))
+  print(p1)
+
+  ps2_glom2 <- ps2_glom %>% dplyr::dplyr::select(dplyr::all_of(selected_cols)) %>% group_by(sample_id, !!sym(taxon)) %>% mutate(Abundance = sum(Abundance)) %>% ungroup() %>% distinct() # distinct == unique
+  p1 <- ggplot(ps2_glom2, aes(x = description, y = Abundance, fill = !!sym(taxon), label = description, label1 = !!sym(taxon), label2 = Abundance)) +
+    geom_bar(stat = "identity", width=1) +
+    scale_y_continuous(expand = c(0,0)) +
+    scale_fill_manual(values = taxcolors) +
+    facet_wrap(facets = facets, nrow = 1, scales = "free_x", strip.position = "top") + # free_x to allow bars to plot without intervening space
+    ylab(paste0(taxon,"\nAbundance")) +
+    theme_classic(base_size = 8) +
+    theme(axis.text.x = element_text(size = 4, hjust = 1, vjust = 1, angle = 70)) + # size in points
+    theme(axis.title.x = element_blank()) +
+    theme(legend.text = element_text(size = 6)) +
+    theme(legend.spacing = unit(1,"mm")) +
+    theme(legend.key.size = unit(3,"mm")) +
+    theme(strip.text = element_text(lineheight = length(facets), margin = margin(10, 10, 10, 10))) +
+    theme(plot.margin = margin(t = 5*length(facets)), plot.title = element_text(margin = margin(b = 5*length(facets)))) +
+    guides(fill = guide_legend(ncol = 3)) +
+    labs(title = paste0("Relative Abundance of ", taxon, title_abund_stmt))
+  ps2_gg_plots[[paste0(taxon, "_bar2")]] <- p1
+  
+  ## NOTE, PLOTLY PLOTS DO NOT WORK WITH KNIT_CHILD WHEN A PDF IS OPEN
+
+  ## Plot with loess smoother, grouped by a metadata category
+
+  save.image(paste0(out_path, "/tmp_ra.rda"))
+  deleted_cols <- c(params_varsubj, "sample_id", params_var1, if (!params_var2 %in% colnames(ps2_glom2)) c() else params_var2, "description")
+
+  ps2_glom2_wide <- ps2_glom2 %>% dplyr::dplyr::select(-dplyr::all_of(deleted_cols)) %>% distinct() %>%  # distinct, remove duplication, which may inerfere with ps2_glom2_wide
+    pivot_wider(names_from = description2, values_from = Abundance) %>% as.data.frame()
+  rownames(ps2_glom2_wide) <- make.unique(as.character(ps2_glom2_wide[,taxon]))
+  rownames(ps2_glom2_wide) <- make.unique(unlist(lapply(rownames(ps2_glom2_wide), function(x) if (nchar(x) > 40) paste0(substr(x,1,35), "...") else x))) # shorten long taxon names
+
+  ps2_glom2_mtx <- as.matrix(ps2_glom2_wide[,-1, drop = F])
+  if (params_var2 %in% c("", params_varsubj)) {
+    ps2_glom2_meta <- matrix(unlist(lapply(strsplit(colnames(ps2_glom2_mtx), "##"), function(x) c(x[1],paste0(x[2:length(x)], collapse = "_")))), ncol = 2, byrow = T)
+    colnames(ps2_glom2_meta) <- c(params_var1, "sample_id")
+  } else {
+    ps2_glom2_meta <- matrix(unlist(lapply(strsplit(colnames(ps2_glom2_mtx), "##"), function(x) c(x[1:2],paste0(x[3:length(x)], collapse = "_")))), ncol = 3, byrow = T)
+    colnames(ps2_glom2_meta) <- c(params_var1, params_var2, "sample_id")
+  }
+  rownames(ps2_glom2_meta) <- make.unique(apply(ps2_glom2_meta, 1, paste0, collapse = "_"))   #colnames(ps2_glom2_mtx)
+  colnames(ps2_glom2_wide)[-1] <- rownames(ps2_glom2_meta)
+  colnames(ps2_glom2_mtx) <- rownames(ps2_glom2_meta)
+
+  ra_xlsx[[paste0(taxon, "_meta")]] <- ps2_glom2_meta
+  ra_xlsx[[paste0(taxon, "_relabund")]] <- ps2_glom2_wide
+  ps2_glom2_meta <- ps2_glom2_meta[,-ncol(ps2_glom2_meta), drop = F] # remove sample_id
+
+  color_sets <- c("red", "blue", "orange", "purple", "yellow", "turquoise")
+  ann_colors <- list()
+  for (col_no in 1:ncol(ps2_glom2_meta)) {
+    color_set <- color_sets[col_no:(col_no+1)]
+    ann_col <- colnames(ps2_glom2_meta)[col_no]
+    ann_colors[[ann_col]] <- setNames(colorRampPalette(color_set)(length(unique(ps2_glom2_meta[,ann_col]))), unique(ps2_glom2_meta[,ann_col]))
+  }
+
+  abund_ann <- data.frame(abund_log10 = log10(apply(ps2_glom2_mtx, 1, mean, na.rm = T)))
+  abund_ann$abund_log10 <- abund_ann$abund_log10 - median(abund_ann$abund_log10, na.rm = T)
+  rownames(abund_ann) <- rownames(ps2_glom2_mtx)
+  ann_colors[["abund_log10"]] <- c("#0060C0", "black", "red")
+
+  p1 <- as.ggplot(pheatmap(log2(ps2_glom2_mtx+0.001),
+         scale = "row",
+         show_rownames = TRUE, show_colnames = FALSE,
+         border_color = NA,
+         cluster_rows = nrow(ps2_glom2_mtx) > 2 & ncol(ps2_glom2_mtx) > 2,
+         cluster_cols = nrow(ps2_glom2_mtx) > 2 & ncol(ps2_glom2_mtx) > 2,
+         clustering_method = "average",
+         clustering_distance_rows = "correlation",
+         clustering_distance_cols = "correlation",
+         cutree_cols = 2, cutree_rows = 2,
+         breaks = seq(-3, 3, 0.05),
+         color = colorRampPalette(c("purple3", "black", "yellow2"))(120),
+         annotation_col = as.data.frame(ps2_glom2_meta),
+         annotation_row = abund_ann,
+         annotation_colors = ann_colors,
+         silent = T, # do not draw plot; without this, pheatmap produces a plot in the html output, even when results='hide' is specified in the chunk options (seems like a bug in addition to the bug affecting which graphics device is current)
+         main = paste0("Scaled, log2-transformed counts for ", taxon, ", row-scaled")))# + theme(legend.position = "bottom") legend is not a legend as far as ggplot is concerned
+  sink(stderr()); print(paste0("current device: ", dev.cur(), " in dev.list:")); print(dev.list()); sink() # pheatmap has changed current dev to png
+  dev.set(main_pdf_dev)
+  ps2_gg_heatmaps[[paste0(taxon, "_ra_heatmap")]] <- p1
+}
+
+out_xlsx <- paste0(out_path,"/2_rel_abundance_by_taxon.xlsx")
+write.xlsx(ra_xlsx, file = out_xlsx)
+
+dev.set(dev.list()["pdf"]) # be sure to close only the pdf
+dev.off()
+
+pdf(paste0(out_path, "/2_rel_abundance_by_taxon_faceted.pdf"), height = 110/25.4, width = (90+20+5*nsamples(ps2))/25.4) # pdf with un-faceted barplots, width 90(legend) + 20 (left axis) + 5*nsamples, 5mm per sample
+for (taxon in taxon_levels) {
+  print(ps2_gg_plots[[paste0(taxon, "_bar2")]])
+}
+dev.set(dev.list()["pdf"]) # be sure to close only the pdf
+dev.off()
+
+pdf(paste0(out_path, "/2_rel_abundance_by_taxon_heatmaps.pdf"), height = 200/25.4, width = (50+2*nsamples(ps2))/25.4)
+for (taxon in taxon_levels) {
+  print(ps2_gg_heatmaps[[paste0(taxon, "_ra_heatmap")]])
+}
+dev.set(dev.list()["pdf"]) # be sure to close only the pdf
+dev.off()
+
+## insert figures without plotly
+```
+
+```{r ra plotly plots, results='asis', warning=FALSE, message=FALSE, echo=FALSE}
+for (i in rev(1:length(ps2_gg_plots))) {
+  cat(sep = "\n", knitr::knit_child(paste0(params_rmd_dir, "/rel_abund_plot_child.Rmd"), quiet = T)) # focus is set to png device in this child
+}
+
+```
+
+<!-- ### download pdf -->
+<!-- last tab include graphs as pdf to download -->
+
+
+<!-- rmarkdown function doesn't recognise multi-line commented-out code, so comment out each line -->
+<!-- ```{r rel abund plotly plots, fig.width=10, fig.height=1.1*length(ps2_ra_plots), results=TRUE} -->
+<!-- subplot(ps2_ra_plots, nrows = ceiling(length(ps2_ra_plots)/2), margin = 0.15/(length(ps2_ra_plots)/2), titleX = T, titleY = T, shareX = F, shareY = F, widths = c(0.5, 0.5))#, which_layout = 1) -->
+<!-- ``` -->
+
+
+<!--
+```{r rarefy if desired}
+if (F) { # add later if required
+  ps2.rare<-rarefy_even_depth(ps2, sample.size=min(sample_sums(ps2)))
+}
+```
+-->
+
+<!-- decide if we are going to account for variation in varsubj, that is treat varsubj as a batch effect that we can regress out. This is important for analysis of alpha diversity metrics as well as later in building differential abundance models and batch correction -->
+```{r decide if include varsubj in models, warning=FALSE, message=FALSE, echo=FALSE}
+
+n_subjs <- length(unique(data.frame(sample_data(ps2))[,params_varsubj]))
+n_subjs_alloc_to_multiple_var1s <- length(which(duplicated(unique(data.frame(sample_data(ps2))[,c(params_varsubj,params_var1)])[,params_varsubj])))
+n_subjs_alloc_to_multiple_var2s <- if (params_var2 == "") n_subjs else length(which(duplicated(unique(data.frame(sample_data(ps2))[,c(params_varsubj,params_var2)])[,params_varsubj]))) # if no var2, set this to max, i.e. n_subjs
+
+REGRESS_VARSUBJ <- FALSE
+if (n_subjs > 1 &
+    (n_subjs_alloc_to_multiple_var1s/n_subjs >= params_subj_thresh &
+     n_subjs_alloc_to_multiple_var2s/n_subjs >= params_subj_thresh)) {
+   REGRESS_VARSUBJ <- TRUE
+}
+```
+
+
+---
+
+## Alpha Diversity
+
+Alpha diversity measures (`r paste0(params_alpha_div_measures, collapse = ", ")`) were computed on each sample. `r ifelse(REGRESS_VARSUBJ, paste0("Normalisation of these measures was carried out by dividing by the mean of the measure within ", params_varsubj, "s. Normalised measures permit sensitive assessment of changes in alpha diversity even in the presence of large differences between ", params_varsubj, "s."), "")` Changes in alpha diversity were assessed in terms of each main variable (`r paste0(params_var1, ifelse(params_var2 == "", " in this case)", paste0(" and ", params_var2, ") as well as their interaction")))`. Since alpha diversity measures are not in general normally distributed, significance of changes was assessed by non-parametric tests. Kruskal-Wallis tests were performed for `r ifelse(params_var2 == "", params_var1, paste0(params_var1, " and ", params_var2, ", and Aligned-Rank Transformation ANOVA tests were performed for interaction effects"))`.
+
+### Table of Measures
+```{r alpha diversity, results='asis', warning=FALSE, message=FALSE, echo=FALSE}
+save.image(paste0(out_path,"/tmp0.rda"))
+div_measures <- params_alpha_div_measures # ACE was NA in almost all samples in one project
+alpha.div <- estimate_richness(ps2, measures = div_measures) # singletons needed here to make reliable estimates. Absence of singletons means estimates may be wrong.
+
+ps2.rich <- cbind(as.data.frame(sample_data(ps2)), counts = rowSums(otu_table(ps2)), alpha.div)
+
+if (REGRESS_VARSUBJ) {
+  for (adm in div_measures) {
+    admN <- paste0(adm, "N")
+    ps2.rich <- ps2.rich %>% group_by(!!sym(params_varsubj)) %>% mutate(!!sym(admN) := (!!sym(adm)+0.001)/(mean(!!sym(adm))+0.001)) %>% ungroup()
+    div_measures <- c(div_measures, admN)
+  }
+}
+
+write.table(ps2.rich, file = paste0(out_path, "/3_alpha_diversity_table.txt"), col.names = T, row.names = T, sep = "\t", quote = F)
+include_vars <- if (params_var2 == "") params_var1 else c(params_var1, params_var2)
+knitr::kable(ps2.rich[,c("sample_id", params_varsubj, include_vars, "biol_rep", "uniq_biol_rep", "counts", div_measures)]) # visible table
+
+table_var1 <- table(ps2.rich[,params_var1]) # in order of levels (not alpha order)
+keep_var1_levels <- names(table_var1)[which(table_var1 > 1)] # char
+keep_var1 <- which(as.data.frame(ps2.rich)[,params_var1] %in% keep_var1_levels) # ps2 is a tibble, functioning as list
+table_var2 <- if (params_var2 == "") c() else table(ps2.rich[,params_var2])
+keep_var2_levels <- if (params_var2 == "") c() else names(table_var2)[which(table_var2 > 1)]
+keep_var2 <- if (params_var2 == "") 1:nrow(ps2.rich) else which(as.data.frame(ps2.rich)[,params_var2] %in% keep_var2_levels)
+keep <- keep_var1[which(keep_var1 %in% keep_var2)] # indices in keep_var1 which are also in keep_var2
+if (params_do_diff_abund == "true") ps2.rich <- ps2.rich[keep, ]
+ps2.rich[, params_var1] <- droplevels(ps2.rich[, params_var1]) # remove any unnecessary levels
+if (params_var2 != "") ps2.rich[, params_var2] <- droplevels(ps2.rich[, params_var2])
+
+alpha_div_analysis_pdf <- paste0(out_path, "/3_alpha_diversity_vs_",params_var2,"_",params_var1,".pdf")
+pdf(alpha_div_analysis_pdf, height = 45/25.4, width = 90/25.4)
+out_file <- paste0(out_path,"/3_alpha_diversity_nonpara_aov.txt")
+
+cat("======================================================\n\n", file = out_file, append = F)
+cat("K-S tests of normality of alpha diversity measures\n\n", file = out_file, append = T)
+cat("======================================================\n\n", file = out_file, append = T)
+for (div_measure in div_measures) {
+  cat("\n", div_measure,"\n\n", sep = "", file = out_file, append = T)
+  capture.output(print(ks.test(ps2.rich[, div_measure], "pnorm"), print.gap = 3), file = out_file, append = T)
+}
+
+cat("======================================================\n\n", file = out_file, append = T)
+cat(paste0("Analysis of alpha diversity vs ",params_var1, " and ", params_var2, "\n\n"), file = out_file, append = T)
+cat("======================================================\n\n", file = out_file, append = T)
+
+gg_figs <- list()
+for (div_measure in div_measures) gg_figs[[div_measure]] <- list()
+
+for (x_var in c(params_var2, params_var1)) {
+  if (x_var == "") { # x_var is params_var2 is "", colour by params_var1
+    next
+  } else if (x_var == params_var2) {
+    other_var <- params_var1
+    other_levels <- params_var1_levels
+    colfunc_tmp <- colfunc
+  } else { # x_var is params_var1
+    other_var <- params_var2
+    if (other_var == "") {
+      other_var <- params_var1
+      other_levels <- params_var1_levels
+      colfunc_tmp <- colfunc
+    } else {
+      other_levels <- params_var2_levels
+      colfunc_tmp <- colfunc2
+    }
+  }
+  colours_manual <- colfunc_tmp(length(unique(as.data.frame(ps2.rich)[,other_var]))) # might not incl all orig other_var levels
+  names(colours_manual) <- unique(as.data.frame(ps2.rich)[,other_var]) # other_levels
+
+
+
+  cat("======================================================\n\n", file = out_file, append = T)
+  cat(paste0("\n\nAnalysis of diversity vs ",x_var,", overall\n\n"), file = out_file, append = T)
+  cat("======================================================\n\n", file = out_file, append = T)
+  for (div_measure in div_measures) {
+    tmp.rch.x_vars <- table(ps2.rich[,x_var]) # one var at a time, need at least 2 values of the var and at least 2 per group
+    tmp.rch.x_vars <- tmp.rch.x_vars[which(tmp.rch.x_vars > 0)] # remove any levels with no data
+    tmp.rch.nx_vars <- length(tmp.rch.x_vars)
+    tmp.rch.x_var_minn <- min(tmp.rch.x_vars)
+    if (tmp.rch.nx_vars >= 2 & tmp.rch.x_var_minn >= 2) {
+      kr <- kruskal.test(as.formula(paste0(div_measure, " ~ ", x_var)), ps2.rich)
+      capture.output(print(kr, print.gap = 3), file = out_file, append = T)
+      kr_p <- kr$p.value
+    } else {
+      cat("\n", "number of states of ", x_var, " in the kruskal-wallis analysis should be at least 2 (is ", tmp.rch.nx_vars, ") ",
+          "and minimum number of samples in each group should be 2 (is ", tmp.rch.x_var_minn, "), skipping.\n\n", sep = "", file = out_file, append = T)
+      kr_p <- NA
+    }
+    plot_title <- paste0(div_measure, " vs ", x_var, ",\nPkw=", signif(kr_p, 2))
+    p1 <- ggplot(ps2.rich, aes(x = !!sym(x_var), y = !!sym(div_measure), color = !!sym(other_var))) + #, group = params_var2)) +
+      geom_boxplot() +
+      geom_point(pch = 16, position = position_jitterdodge()) +
+      scale_color_manual(values = colours_manual) +
+      theme_classic(base_size = 8) + theme(plot.title = element_text(size = 6)) +
+      labs(title = plot_title)
+    print(p1)
+    gg_figs[[div_measure]][[x_var]] <- p1
+    dev.set(dev.list()["pdf"]) # did ggplotly disrupt this?
+  }
+}
+
+if (params_var2 != "" & params_do_diff_abund == "true") { #skip whole ART analysis if there is no second variable or if we are not doing differential analysis
+
+
+    library(ARTool)
+  }
+  cat("======================================================\n\n", file = out_file, append = T)
+  cat(paste0("\n\nAnalysis of alpha diversity vs ",params_var1, ":", params_var2, " interaction\n\n"), file = out_file, append = T)
+  cat("======================================================\n\n", file = out_file, append = T)
+  for (div_measure in div_measures) {
+    cat("------------------------------------------------------\n\n", file = out_file, append = T)
+    cat("\n\nAnalysis of ",div_measure," diversity vs ", params_var1, ":", params_var2, " interaction \n\n", sep = "", file = out_file, append = T)
+    cat("------------------------------------------------------\n\n", file = out_file, append = T)
+    for (i in 2:length(params_var1_levels)) {
+      for (j in 2:length(params_var2_levels)) {
+        cat("\n", params_var1,params_var1_levels[i],":",params_var2,params_var2_levels[j],"\n\n", sep = "", file = out_file, append = T)
+        tmp.rch <- ps2.rich %>% filter(!!sym(params_var1) %in% params_var1_levels[c(1,i)] & !!sym(params_var2) %in% params_var2_levels[c(1,j)])
+
+        tmp.rch.combos <- tmp.rch[,c(params_var1, params_var2)] # should have 4 combos and >=2 per combo for a valid model
+        tmp.rch.ncombos <- nrow(unique(tmp.rch.combos))
+        minn.rch.combos <- min(table(tmp.rch.combos))
+        if (tmp.rch.ncombos == 4 & minn.rch.combos >= 2) {
+          m <- art(as.formula(paste0(div_measure, " ~ ", params_var1, "*", params_var2)), data = tmp.rch)
+
+          if (sd(m$residuals, na.rm = T) < sqrt(.Machine$double.eps)) {
+            cat("\n", "residual deviance in fitted model is near zero, skipping\n\n", sep = "", file = out_file, append = T)
+            anova_m_p_signif <- NA
+            next
+          } else {
+            anova_m <- anova(m)
+            capture.output(print(anova_m, print.gap = 3), file = out_file, append = T)
+            anova_m_p_signif <- signif(anova(m)[paste0(params_var1, ":", params_var2), "Pr(>F)"], 2)
+          }
+        } else {
+          cat("\n", "number of combos of ", params_var1, " and ", params_var2, " in the interaction ", params_var1, ":", params_var2, " should be 4 (is ", tmp.rch.ncombos, ") ",
+              "and minimum number of samples in each group should be 2 (is ", minn.rch.combos, "), skipping.\n\n", sep = "", file = out_file, append = T)
+          anova_m_p_signif <- NA
+          next
+        }
+        cat("\n------------------------------------------------------\n\n", file = out_file, append = T)
+        plot_title <- paste0(params_var1,params_var1_levels[i],":",params_var2,params_var2_levels[j],",\n",
+                              div_measure, ", Part=", anova_m_p_signif )
+
+        colours_manual <- colfunc(2) # only assess 2 levels of each var in interaction length(unique(as.data.frame(ps2.rich)[,other_var])))
+        names(colours_manual) <- params_var1_levels[c(1,i)]
+
+        p1 <- ggplot(tmp.rch, aes(x = !!sym(params_var2), y = !!sym(div_measure), color = !!sym(params_var1))) + #, group = !!sym(params_var1))) +
+          geom_boxplot() +
+          geom_point(pch = 16, position = position_jitterdodge()) +
+          scale_color_manual(values = colours_manual) +
+          theme_classic(base_size = 8) + theme(plot.title = element_text(size = 6)) +
+          labs(title = plot_title)
+        print(p1)
+        gg_figs[[div_measure]][[paste0(i, " ", j)]] <- p1
+        dev.set(dev.list()["pdf"]) # did ggplotly disrupt this?
+      }
+    }
+  }
+}
+}
+cat("======================================================\n\n", file = out_file, append = T)
+}
+dummy <- dev.off()
+```
+
+### Differential Analysis Plots {.tabset}
+```{r alpha diversity differential plots, results='asis', warning=FALSE, message=FALSE, echo=FALSE}
+for (div_measure in names(gg_figs)) {
+  fig_list <- gg_figs[[div_measure]]
+  if (length(fig_list) == 0) next
+  for (fig_list_i in 1:length(fig_list)) {
+    fig_list[[fig_list_i]] <- fig_list[[fig_list_i]] + theme_classic(base_size = 16) + theme(plot.title = element_text(size = 12)) # double text size in each sub-fig
+  }
+  cat("\n", knitr::knit_child(paste0(params_rmd_dir, "/alpha_div_plot_child.Rmd"), quiet = T))
+}
+```
+
+<!-- #### download pdf -->
+<!-- include graphs as pdf to download -->
+
+
+<!--
+```{r alpha div plots, fig.width=10, fig.height=2.2*ceiling(length(gg_figs)/5), results=TRUE, eval=FALSE}
+ncols <- if (length(gg_figs) < 5) length(gg_figs) else 5
+nrows <- ceiling(length(gg_figs)/5)
+
+ggarrange(plotlist = gg_figs, nrow = nrows, ncol = ncols, labels = "AUTO")
+```
+-->
+
+
+```{r no beta div or diff abund session info and exit, results='asis', eval=(nsamples(ps2) < 2)}
+cat("\n\n---\n\n## Beta Diversity\n\nOnly ", nsamples(ps2), " samples remain, insufficient to calculate distances and perform beta diversity calculations.\n\n## Library Versions\n\n") # can also close with an empty, unnumbered header if no title is needed: cat("\n {-}\n")
+print(sessionInfo())
+knitr::knit_exit()
+```
+
+
+
+---
+
+## Beta Diversity {.tabset}
+
+Beta diversity plots were constructed based on Principal Coordinate analysis of Bray-Curtis dissimilarities. The *adonis* function from the *vegan* package in R was used to perform analysis of variance on these measures.
+
+<!--
+-->
+```{r beta diversity, results='asis', warning=FALSE, message=FALSE, echo=FALSE}
+save.image(paste0(out_path,"/tmp1.rda"))
+
+meta <- as(sample_data(ps2), "data.frame")
+bray.pcoa <- ordinate(ps2, method="PCoA",distance="bray")
+plot_df <- plot_ordination(ps2, bray.pcoa, axes = c(1,2), justDF = T)
+
+pdf(paste0(out_path, "/4_beta_diversity_vs_",params_var2,"_",params_var1,".pdf"), height = 50/25.4, width = 95/25.4)
+if (params_var2 != "") {
+  colours_manual <- colfunc(length(params_var2_levels))
+  names(colours_manual) <- params_var2_levels
+  p1 <- ggplot(plot_df, aes(x = Axis.1, y = Axis.2, color = !!sym(params_var2), label = sample_id, label1 = !!sym(params_var1), label2 = !!sym(params_var2) )) +
+    geom_point(size = 1) +
+    scale_color_manual(values = colours_manual) +
+    theme_classic(base_size = 8) +
+    theme(legend.direction = "vertical", legend.key.size = unit(3, "mm")) +
+    labs(title = paste0("PCoA of Bray Curtis Distances by ",params_var2))
+  print(p1)
+}
+colours <- colfunc(length(unique(meta[,params_var1])))
+names(colours) <- unique(meta[,params_var1])
+p2 <- ggplot(plot_df, aes(x = Axis.1, y = Axis.2, color = !!sym(params_var1), label = sample_id, label1 = !!sym(params_var1), label2 = !!sym(params_var2) )) +
+  geom_point(size = 1) +
+  scale_color_manual(values = colours) +
+  theme_classic(base_size = 8) +
+  theme(legend.direction = "vertical", legend.key.size = unit(3, "mm")) +
+  labs(title = paste0("PCoA of Bray Curtis Distances by ",params_var1))
+print(p2)
+colours <- colfunc(length(unique(meta[,params_varsubj])))
+names(colours) <- unique(meta[,params_varsubj])
+p3 <- ggplot(plot_df, aes(x = Axis.1, y = Axis.2, color = !!sym(params_varsubj), label = sample_id, label1 = !!sym(params_var1), label2 = !!sym(params_var2) )) +
+  geom_point(size = 1) +
+  scale_color_manual(values = colours) +
+  theme_classic(base_size = 8) +
+  theme(legend.direction = "vertical", legend.key.size = unit(3, "mm")) +
+  guides(col = guide_legend(ncol = 2)) +
+  labs(title = paste0("PCoA of Bray Curtis Distances by ", params_varsubj))
+print(p3)
+tmp <- dev.off() # prevent this appearing in result html
+
+
+
+bray_dist <- phyloseq::distance(ps2, method="bray")
+
+vars_to_use <- c()
+for (varname in c(params_var1, params_var2)) {
+  if (varname == "") next
+  vartable <- table(as.data.frame(sample_data(ps2))[,varname])
+  if (length(which(vartable >= 2)) > 1) vars_to_use <- c(vars_to_use, varname)
+}
+var_formula_adonis <- ""
+var_formula_deseq <- ""
+var_formula_ancom <- ""
+if (length(vars_to_use) == 2) {
+
+  have_int <- FALSE
+  test_table <- data.frame(sample_data(ps2))[,vars_to_use] %>% mutate(!!sym(params_var1) := as.character(!!sym(params_var1)), !!sym(params_var2) := as.character(!!sym(params_var2)))
+  for (i in 2:length(params_var1_levels)) for (j in 2:length(params_var2_levels)) {
+     vartable <- table(test_table %>% filter(!!sym(params_var1) %in% params_var1_levels[c(1,i)] & !!sym(params_var2) %in% params_var2_levels[c(1,j)]))
+     if (min(vartable) >= 2) have_int <- TRUE
+  }
+  if (have_int) {
+    var_formula_deseq <- paste0(paste(vars_to_use, collapse = "+"), " + ", paste(vars_to_use, collapse = ":"))
+    var_formula_deseq_batch <- paste(vars_to_use, collapse = "+")
+    var_formula_adonis <- var_formula_deseq # paste(vars_to_use, collapse = "*")
+    var_formula_ancom <- paste(vars_to_use, collapse = "*")
+  } else {
+    var_formula_adonis <- paste(vars_to_use, collapse = "+")
+    var_formula_deseq <- var_formula_adonis
+    var_formula_deseq_batch <- var_formula_adonis
+    var_formula_ancom <- var_formula_adonis
+  }
+} else { # only one var
+  var_formula_adonis <- if (length(vars_to_use) == 1) vars_to_use else "1"
+  var_formula_deseq <- var_formula_adonis
+  var_formula_deseq_batch <- var_formula_adonis
+  var_formula_ancom <- var_formula_adonis
+}
+adonis_aov_rslt <- format(adonis2(as.formula(paste0("bray_dist ~ ", var_formula_adonis)), data = meta, permutations = 1e4, parallel = 1, na.action = na.exclude, by = "terms"), digits = 3) # perms = 1e5, parallel = 5 was causing error: file descriptor is too large for select()
+
+padonis <- ggtexttable(adonis_aov_rslt, theme = ttheme(base_size = 8, padding = unit(c(3,3), "mm")))
+
+out_file <- paste0(out_path,"/4_anova_dist_anova_vs_var2_var1.txt")
+cat(paste0("Adonis2 analysis of variance of ", params_var1, " and ",params_var2,"\n\n"), file = out_file, append = F)
+write.table(adonis_aov_rslt, file = out_file, col.names = NA, row.names = T, sep = "\t", quote = F, append = T)
+
+save.image(paste0(out_path,"/tmp2.rda"))
+
+beta_div_figs <- if (params_var2 == "") list(p2, p3, padonis) else list(p1, p2, p3, padonis)
+beta_div_fig_names <- if (params_var2 == "") c() else paste0("coloured by ", params_var2)
+beta_div_fig_names <- c(beta_div_fig_names, paste0("coloured by ", params_var1), paste0("coloured by ", params_varsubj), "adonis analysis of variance")
+names(beta_div_figs) <- beta_div_fig_names
+
+for (beta_div_fig in names(beta_div_figs)) {
+  cat(sep = "\n", knitr::knit_child(paste0(params_rmd_dir, "/beta_div_plot_child.Rmd"), quiet = T))
+  cat(sep = "", "\n\n\nsee supplementary pdf 4_beta_diversity_vs_",params_var2,"_",params_var1,".pdf\n\n\n")
+}
+
+```
+
+<!-- ### download pdf -->
+<!-- include graphs as pdf to download -->
+
+
+
+```{r no diff abund session info and exit, results='asis', eval=(params_do_diff_abund == "false")}
+cat("\n## Library Versions\n") # can also close with an empty, unnumbered header if no title is needed: cat("\n {-}\n")
+print(sessionInfo())
+knitr::knit_exit()
+```
+
+
+---
+
+## Differential Abundance Analysis
+
+Differential abundance analysis was carried out at all levels of the taxonomy tree using _DESeq2_ (Love et al., Genome Biology v15:550 2014 [PMID: 25516281](https://pubmed.ncbi.nlm.nih.gov/25516281/) ) and _ANCOMBC_ (Lin & Peddada, Nature Methods v21:83-91 2024 [PMID: 38158428](https://pubmed.ncbi.nlm.nih.gov/38158428/) ) packages in R, except where fewer than five taxa precluded meaningful analysis. In all such analyses, taxa were discarded if less than `r 100*params_subj_thresh`% of `r params_varsubj`s had non-zero counts. Secondly, taxa were also discarded if less than `r 100*params_asv_min_frac_samples`% of samples had at least `r params_asv_min_depth` counts.
+
+<!--
+-->
+
+<!-- include some functions for use in DA analysis -->
+```{r include da functions, child = paste0(params_rmd_dir, '/da_analysis_fcns_child.Rmd')}
+```
+
+<!--
+-->
+```{r make deseq obj and count matrices}
+save.image(paste0(out_path,"/tmp2b.rda"))
+
+up_down_colours <- c("red", "grey70", "#004080")
+names(up_down_colours) <- c("up", "ns", "dn")
+
+diff_abund_table <- data.frame()
+diff_abund_xls_sheets <- list()
+diff_abund_xls_sheets[["group_contrasts"]] <- list()
+diff_abund_xls_sheets[["subgroup_contrasts"]] <- list()
+
+set.seed(100) # for plots
+subgrp_effects_volcano_figs <- list()
+subgrp_effects_dotplot_figs <- list()
+subgrp_effects_error_msgs <- list() # for reporting errors that preclude valid analysis
+main_effects_volcano_figs <- list()
+main_effects_dotplot_figs <- list()
+main_effects_error_msgs <- list() # for reporting errors that preclude valid analysis
+subgrp_contrasts_p_qc <- list() # store DESeq results to analyse biased occurrence of significant p-values in low-abundance taxa
+main_effects_p_qc <- list() # store results for main effects and their interactions
+
+
+dds_formula_varsubj <- if (REGRESS_VARSUBJ) paste0(params_varsubj, " + ") else ""
+dds_formula <- paste0("~ ", dds_formula_varsubj, var_formula_deseq)
+
+for (nth_taxon in rev(1:ncol(tax_table(ps2)))) {
+  taxon_level <- colnames(as.data.frame(tax_table(ps2)))[nth_taxon]
+
+  subgrp_effects_volcano_figs[[taxon_level]] <- list()
+  subgrp_effects_dotplot_figs[[taxon_level]] <- list()
+  subgrp_effects_error_msgs[[taxon_level]] <- ""
+  main_effects_volcano_figs[[taxon_level]] <- list()
+  main_effects_dotplot_figs[[taxon_level]] <- list()
+  main_effects_error_msgs[[taxon_level]] <- ""
+
+  num_taxa <- length(unique(as.matrix(tax_table(ps2))[,taxon_level]))
+  if (num_taxa <= 4) {
+    err_msg <- paste0("\n\nDifferential abundance analysis could not proceed at ", taxon_level, " level because there were only ", num_taxa, " taxa before initial taxon agglomeration.\n\n")
+    main_effects_error_msgs[[taxon_level]] <- paste0(main_effects_error_msgs[[taxon_level]], err_msg)
+    subgrp_effects_error_msgs[[taxon_level]] <- paste0(subgrp_effects_error_msgs[[taxon_level]], err_msg)
+    next
+  }
+
+  ps2_glom <- ps2 %>% tax_glom(taxrank = taxon_level) # agglomerate; one amplicon is chosen per unique taxon
+  
+  tax_table(ps2_glom) <- tax_table(ps2_glom)[,1:nth_taxon]
+
+  ps2_glom <- ps2_glom %>% subset_samples(!is.na(sample_data(ps2_glom)[, params_var1]))
+  ps2_glom <- if (params_var2 == "") ps2_glom else (ps2_glom %>% subset_samples(!is.na(sample_data(ps2_glom)[, params_var2])))
+
+  ntaxa_pre <- ntaxa(ps2_glom) #  ntaxa_pre <- nrow(dds_glom_raw)
+  ps2_glom <- remove_zero_variance_taxa(ps2_glom)
+
+  sample_data_tmp <- sample_data(ps2_glom)@.Data
+  vars_vec <- if (params_var2 == "") params_var1 else c(params_var1, params_var2)
+  contingency_table <- table(as.data.frame(sample_data(ps2_glom))[,vars_vec])
+  if (any(contingency_table == 0)) {
+    err_msg <- paste0("\n\nDifferential abundance analysis could not proceed at ", taxon_level, " level because metadata contingency table was not full rank before initial DA model fitting.\n\n")
+    main_effects_error_msgs[[taxon_level]] <- paste0(main_effects_error_msgs[[taxon_level]], err_msg)
+    subgrp_effects_error_msgs[[taxon_level]] <- paste0(subgrp_effects_error_msgs[[taxon_level]], err_msg)
+    next
+  }
+  if (any(contingency_table < 2)) {
+    err_msg <- paste0("\n\nDifferential abundance analysis could not proceed at ", taxon_level, " level because 1+ metadata groups contained 0 or 1 samples and thus no dispersion before initial DA model fitting.\n\n")
+    main_effects_error_msgs[[taxon_level]] <- paste0(main_effects_error_msgs[[taxon_level]], err_msg)
+    subgrp_effects_error_msgs[[taxon_level]] <- paste0(subgrp_effects_error_msgs[[taxon_level]], err_msg)
+    next
+  }
+
+  ## search for imbalance in data/structural zeros, which won't be handled by ANCOM
+  taxon_subj_gt0_counts <- apply(otu_table(ps2_glom)@.Data,
+                                 if (ps2_glom@otu_table@taxa_are_rows) 1 else 2,
+                                 function (x, subjs = as.character(sample_data(ps2_glom)[[params_varsubj]]))
+                                   return(sum(tapply(x, INDEX = subjs, sum) > 0) / length(unique(subjs))))
+  keep_taxon_frac_subj <- taxon_subj_gt0_counts > params_subj_thresh
+  taxon_frac_ok_counts <- apply(otu_table(ps2_glom)@.Data,
+                                if (ps2_glom@otu_table@taxa_are_rows) 1 else 2,
+                                function (x, ns = nsamples(ps2_glom))
+                                  return(sum(x >= params_asv_min_depth)/ns))
+  keep_taxon_frac_ok <- taxon_frac_ok_counts > params_asv_min_frac_samples
+  keep_combined <- keep_taxon_frac_subj & keep_taxon_frac_ok
+  ps2_glom <- ps2_glom %>% subset_taxa(keep_combined)
+  ntaxa_post <- ntaxa(ps2_glom)
+  if (ntaxa_post >= 4) {
+    err_msg <- paste0("At ", taxon_level, " level, ", (ntaxa_pre-ntaxa_post), " of ", ntaxa_pre, " were lost because less than ", (100*params_subj_thresh) , "% of subjects had >0 counts, or because less than ", (100*params_asv_min_frac_samples), "% of samples had at least ", params_asv_min_depth, "counts.\n\n")
+  } else if (ntaxa_post < 4) {
+    err_msg <- paste0("\n\nDifferential abundance analysis could not proceed at ",
+                      taxon_level, " level because ",
+                      "only ", ntaxa_post, " taxa had >0 counts in at least ",
+                      (100*params_subj_thresh) , "% of subjects and at least ",
+                      params_asv_min_depth, " in at least ",
+                      (100*params_asv_min_frac_samples), "% of samples.\n\n")
+  }
+  main_effects_error_msgs[[taxon_level]] <- paste0(main_effects_error_msgs[[taxon_level]], err_msg)
+  subgrp_effects_error_msgs[[taxon_level]] <- paste0(subgrp_effects_error_msgs[[taxon_level]], err_msg)
+  if (ntaxa_post < 4) {
+    next
+  }
+
+  ntaxa_pre <- ntaxa_post
+  tax_mtx <- as.matrix(tax_table(ps2_glom)) #  tax_mtx <- as.matrix(rowData(dds_glom_raw)) # derive this before fitting to get just taxa
+
+  keep <- fit_all_da_models(ps2_glom)
+  ntaxa_post <- length(which(keep))
+  if (ntaxa_post >= 4) {
+    err_msg <- paste0("Of ", (ntaxa_pre), " taxa, DA model fits converged ",
+                      "for ", ntaxa_post, " taxa, so these only were further analysed.\n\n")
+  } else if (ntaxa_post < 4) {
+    err_msg <- paste0("\n\nDifferential abundance analysis could not proceed at ",
+                      taxon_level, " level because DA model fits converged ",
+                      "for only ", ntaxa_post, " taxa.\n\n")
+  }
+  main_effects_error_msgs[[taxon_level]] <- paste0(main_effects_error_msgs[[taxon_level]], err_msg)
+  subgrp_effects_error_msgs[[taxon_level]] <- paste0(subgrp_effects_error_msgs[[taxon_level]], err_msg)
+  if (ntaxa_post < 4) {
+    next
+  }
+
+  abs_abund_xls_sheets[[taxon_level]] <- data.frame(as.data.frame(tax_table(ps2_glom)), t(otu_table(ps2_glom)@.Data), stringsAsFactors = F)
+  ps2_glom <- ps2_glom %>% subset_taxa(keep)
+
+
+  create_normd_batchcorr_mtx <- function() {#create_normd_batchcorr_mtx <- function(this_dds) {
+    
+    this_dds <- phyloseq_to_deseq2(ps2_glom, as.formula(paste0("~", var_formula_deseq_batch)))
+    this_dds <- tryCatch({
+      estimateSizeFactors(this_dds)
+    }, error = function(err) {
+
+      return(estimateSizeFactors(this_dds, type = "poscounts"))
+    })
+    this_dds <- estimateDispersions(this_dds)
+
+    nsub_vst <- length(which(rowMeans(counts(this_dds, normalized = T), na.rm = T) > 10))
+
+    vsd <- tryCatch({
+      vst(this_dds, nsub = nsub_vst, blind = FALSE, fitType = "parametric") # normalise, but don't be blind to groups, result is log2 transformed and normalised, suitable for removeBatchEffect
+    }, error = function(err) {
+
+
+      return(vst(this_dds, nsub = nsub_vst, blind = FALSE, fitType = "mean"))
+    })
+
+    mat <- assay(vsd)
+    mm <- model.matrix(as.formula(paste0("~ ", var_formula_deseq_batch)), colData(vsd)) # exclude interaction term and varsubj
+    if (REGRESS_VARSUBJ) {
+      sink(stderr()); print("removing batch effect"); sink();
+      mat_bc <- limma::removeBatchEffect(mat, batch=as.data.frame(colData(vsd))[,params_varsubj], design=mm)
+    } else {
+      sink(stderr()); print("skipping batch effect removal"); sink();
+      mat_bc <- mat
+    }
+
+    return(mat_bc)
+  }
+
+  mat2_raw <- create_normd_batchcorr_mtx() # create_normd_batchcorr_mtx(dds_glom_raw)
+  mat2 <- mat2_raw # outliers not removed by DESeq
+
+  set.seed(100) # for jitter in plots in this section
+
+  analyse_main_effects_and_interactions("sig", up_down_colours)  ###### ANCOM logFC,P shown as a mouse-over label in graphs
+
+  if (params_var2 != "") {
+
+    do_var1_contrasts_at_var2_values(params_var1, params_var1_levels, params_var2, params_var2_levels, "sig", up_down_colours)
+
+    do_var1_contrasts_at_var2_values(params_var2, params_var2_levels, params_var1, params_var1_levels, "sig", up_down_colours)
+  }
+
+}
+```
+
+## Plots of between-group contrasts {.tabset}
+
+Differential abundance analysis was carried out in two phases. The first phase addressed response of taxa to the main effects and interactions individually. Volcano plots were constructed for each level of the taxonomy and for all possible contrasts in each main effect and all possible interaction effects. It should be noted that DESeq2 limits interaction effects as relative to the first (control) treatment for each variable. All volcano plots were plotted with mouse-over tooltips assigned to significantly-changed taxa. Follow-up plots of normalised counts for individual taxa were also plotted, coloured by the appropriate main variable. For these follow-up plots, all plots for a given taxon level were sorted in order of decreasing significance and the top 20 were plotted on this html report. These and all plots of lower significance are present in the indicated pdf files.
+<!-- print out saved plots in a pdf and in a tabset -->
+```{r main effect volcanos and dotplots to pdf}
+main_effects_dotplot_figs <- order_level2_by_p(main_effects_dotplot_figs) # expects a list of list with p value as first element of second-level keys
+print_volcanos_and_dotplots(main_effects_volcano_figs, paste0(out_path, "/5_diffabund_analyses_grpcontrasts_volcanos.pdf"),
+                            main_effects_dotplot_figs, paste0(out_path, "/5_diffabund_analyses_grpcontrasts_dotplots.pdf"))
+```
+
+```{r main effect plotly volcano tabs, results='asis', warning=FALSE, message=FALSE, echo=FALSE}
+volcano_figs <- main_effects_volcano_figs
+dotplot_figs <- main_effects_dotplot_figs
+error_msgs <- main_effects_error_msgs
+supp_filenames <- "5_seqtab_nochim_tables.xlsx, 5_diffabund_analyses_grpcontrasts.xlsx, 5_diffabund_analyses_grpcontrasts_volcanos.pdf and 5_diffabund_analyses_grpcontrasts_dotplots.pdf"
+for (taxon_level in names(error_msgs)) {
+  cat(sep = "\n", knitr::knit_child(paste0(params_rmd_dir, "/direct_contrast_plot_child.Rmd"), quiet = T))
+}
+```
+
+<!-- ### QC on DA pvalues -->
+```{r main effect QC on DA pvalues, fig.height=2.5, fig.width=4, results='asis', warning=FALSE, message=FALSE, echo=FALSE}
+cat("\n### QC on DA pvalues\n");
+p <- qc_result_p_distr(main_effects_p_qc, paste0(out_path,"/5_diffabund_analyses_grpcontrasts_pvalue_qc.rda")) + ggtitle("")
+print(p)
+
+```
+
+
+
+
+`r if (params_var2 != "") paste0("## Plots of within-group contrasts {.tabset}\n\n",
+  "Finally, differential abundance analysis was carried out for contrasts in ", params_var2,
+  " within groups of samples at individual levels of the ", params_var1, " factor ",
+  "and contrasts in ", params_var1, " within groups of samples at individual levels of the ", params_var2, " factor. ",
+  "These are termed 'within-group contrasts'.",
+  " Again, at each taxon level, all volcano plots are provided with mouse-over tooltips for significant results. ",
+  "Up to 20 normalised-count plots, sorted by level of significance and coloured by subject variable (", params_varsubj,
+  "), are provided below the volcano plots. ",
+  "All volcano and normalised count plots are provided in the indicated pdf files.\n\n") else ""`
+
+
+<!-- print out saved plots in a pdf and in a tabset -->
+```{r subgroup volcanos and dotplots to pdf, eval = (params_var2 != "")}
+subgrp_effects_dotplot_figs <- order_level2_by_p(subgrp_effects_dotplot_figs) # expects a list of list with p value as first element of second-level keys
+print_volcanos_and_dotplots(subgrp_effects_volcano_figs, paste0(out_path, "/5_diffabund_analyses_subgrpcontrasts_volcanos.pdf"),
+                            subgrp_effects_dotplot_figs, paste0(out_path, "/5_diffabund_analyses_subgrpcontrasts_dotplots.pdf"))
+```
+
+```{r subgroup plotly volcano tabs, results='asis', warning=FALSE, message=FALSE, echo=FALSE, eval = (params_var2 != "")}
+volcano_figs <- subgrp_effects_volcano_figs
+dotplot_figs <- subgrp_effects_dotplot_figs
+error_msgs <- subgrp_effects_error_msgs
+supp_filenames <- "5_seqtab_nochim_tables.xlsx, 5_diffabund_analyses_subgrpcontrasts.xlsx, 5_diffabund_analyses_subgrpcontrasts_volcanos.pdf and 5_diffabund_analyses_subgrpcontrasts_dotplots.pdf"
+for (taxon_level in names(error_msgs)) {
+  cat(sep = "\n", knitr::knit_child(paste0(params_rmd_dir, "/direct_contrast_plot_child.Rmd"), quiet = T))
+}
+```
+
+
+```{r subgroup QC on DA pvalues, fig.height=2.5, fig.width=4, results='asis', warning=FALSE, message=FALSE, echo=FALSE, eval = (params_var2 != "")}
+cat("### QC on DA pvalues\n\n")
+p <- qc_result_p_distr(subgrp_contrasts_p_qc, paste0(out_path,"/5_diffabund_analyses_subgrpcontrasts_pvalue_qc.rda")) + ggtitle("")
+print(p)
+
+```
+
+
+<!-- ### download pdf -->
+<!-- last tab include graphs as pdf to download -->
+
+
+```{r write out contrasts tables}
+
+
+out_xlsx_str <- ""
+
+out_list <- list()
+for (sheetname in names(abs_abund_xls_sheets)) {
+  if (min(dim(abs_abund_xls_sheets[[sheetname]])) == 0) {
+
+    next
+  } else {
+    out_list[[sheetname]] <- abs_abund_xls_sheets[[sheetname]]
+  }
+}
+out_xlsx <- paste0(out_path,"/5_seqtab_nochim_tables.xlsx")
+if (length(out_list) > 0) {
+  write.xlsx(out_list, file = out_xlsx)
+  out_xlsx1 <- "5_seqtab_nochim_tables.xlsx"
+} else {
+  out_xlsx1 <- "no results"
+}
+
+out_list <- list()
+for (sheetname in names(diff_abund_xls_sheets[["group_contrasts"]])) {
+  if (min(dim(diff_abund_xls_sheets[["group_contrasts"]][[sheetname]])) == 0) {
+
+    next
+  } else {
+    out_list[[sheetname]] <- diff_abund_xls_sheets[["group_contrasts"]][[sheetname]]
+  }
+}
+out_xlsx <- paste0(out_path,"/5_diffabund_analyses_grpcontrasts.xlsx")
+if (length(out_list) > 0) {
+  write.xlsx(out_list, file = out_xlsx)
+  out_xlsx2 <- "5_diffabund_analyses_grpcontrasts.xlsx"
+} else {
+  out_xlsx2 <- "no results"
+}
+
+out_list <- list()
+for (sheetname in names(diff_abund_xls_sheets[["subgroup_contrasts"]])) {
+  if (min(dim(diff_abund_xls_sheets[["subgroup_contrasts"]][[sheetname]])) == 0) {
+
+    next
+  } else {
+    out_list[[sheetname]] <- diff_abund_xls_sheets[["subgroup_contrasts"]][[sheetname]]
+  }
+}
+out_xlsx <- paste0(out_path,"/5_diffabund_analyses_subgrpcontrasts.xlsx")
+if (length(out_list) > 0) {
+  write.xlsx(out_list, file = out_xlsx)
+  out_xlsx3 <- "5_diffabund_analyses_subgrpcontrasts.xlsx"
+} else {
+  out_xlsx3 <- "no results"
+}
+
+```
+
+## Library Versions
+```{r session info and exit, results=TRUE}
+print(sessionInfo())
+knitr::knit_exit()
+```
+

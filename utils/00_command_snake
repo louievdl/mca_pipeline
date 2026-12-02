@@ -1,0 +1,4 @@
+# 20250718, after restructuring directories and renaming repo, tried redoing CGEBMPxxxx
+snakemake --cluster "sbatch --partition={resources.queue} --cpus-per-task={resources.cpus} --mem-per-cpu={resources.mem} --time={resources.run_time}" --jobs 10 --printshellcmds -s ../scripts/snake_16s.py --configfile ../snake_config/CGEBMPxxxx_explained.yml
+# success
+

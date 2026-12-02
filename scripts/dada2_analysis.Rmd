@@ -1,0 +1,399 @@
+---
+title: "`r basename(params$proj_path)`: Amplicon sequence-variant analysis"
+author: "`r params$proj_author`"
+date: "`r format(Sys.time(), '%Y-%m-%d %H:%M:%S')`"
+code_author: "Louie van de Lagemaat"
+output:
+  html_document:
+    theme: cerulean
+    toc: true
+    toc_depth: 2
+    toc_float: true
+    self_contained: false
+params:
+  proj_author: "Analyst"
+  threads: 1
+  proj_path: "."
+  trim_stmt: ""
+  metadata_file: "metadata.csv"
+  data_to_analyse: "trimmed"
+  read1_trunc_len: 250
+  read2_trunc_len: 250
+  max_exp_errors_per_read1: 2
+  max_exp_errors_per_read2: 2
+  trunc_q_read1: 2
+  trunc_q_read2: 2
+  min_amplicon_length: 0
+  max_amplicon_length: 600
+  pos_control_name: ""
+  genus_db: "silva_nr_v138_train_set.fa.gz"
+  species_db: "silva_species_assignment_v138.fa.gz"
+  taxon_levels: "Kingdom,Phylum,Class,Order,Family,Genus,Species"
+---
+
+## Overview
+
+`r params$trim_stmt` Amplicon sequence variants were inferred with **DADA2**. Read pairs were filtered using the configured truncation lengths, truncation-quality thresholds and maximum expected-error limits. PhiX reads were removed. Separate error models were learned for forward and reverse reads, denoised reads were merged, ASVs outside the configured length range were removed, chimeras were removed by the consensus method, and taxonomy was assigned using `r basename(params$genus_db)` `r if (nzchar(params$species_db)) paste0("and species reference ", basename(params$species_db)) else "without a separate species reference"`.
+
+```{css, echo=FALSE}
+p { margin-top: 0; margin-bottom: 1em; }
+```
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  fig.keep = "high", fig.show = "asis", echo = FALSE, message = FALSE,
+  warning = NA, results = FALSE, fig.width = 6, fig.height = 6,
+  fig.path = "figure-html/"
+)
+knitr::opts_knit$set(
+  root.dir = ".",
+  base.dir = file.path(params$proj_path, "results", "dada2")
+)
+options(knitr.duplicate.label = "allow")
+
+required_parameter_names <- c(
+  "proj_author", "threads", "proj_path", "trim_stmt", "metadata_file",
+  "data_to_analyse", "read1_trunc_len", "read2_trunc_len",
+  "max_exp_errors_per_read1", "max_exp_errors_per_read2", "trunc_q_read1",
+  "trunc_q_read2", "min_amplicon_length", "max_amplicon_length",
+  "pos_control_name", "genus_db", "species_db", "taxon_levels"
+)
+missing_parameter_names <- setdiff(required_parameter_names, names(params))
+if (length(missing_parameter_names)) {
+  stop("Missing required parameters: ", paste(missing_parameter_names, collapse = ", "), call. = FALSE)
+}
+
+for (parameter_name in required_parameter_names) {
+  assign(paste0("params_", parameter_name), params[[parameter_name]], envir = knitr::knit_global())
+}
+params_threads <- as.integer(params_threads)
+params_read1_trunc_len <- as.integer(params_read1_trunc_len)
+params_read2_trunc_len <- as.integer(params_read2_trunc_len)
+params_trunc_q_read1 <- as.integer(params_trunc_q_read1)
+params_trunc_q_read2 <- as.integer(params_trunc_q_read2)
+params_max_exp_errors_per_read1 <- as.numeric(params_max_exp_errors_per_read1)
+params_max_exp_errors_per_read2 <- as.numeric(params_max_exp_errors_per_read2)
+params_min_amplicon_length <- as.integer(params_min_amplicon_length)
+params_max_amplicon_length <- as.integer(params_max_amplicon_length)
+params_pos_control_name <- as.character(params_pos_control_name)
+params_pos_control_name <- params_pos_control_name[nzchar(params_pos_control_name)]
+params_taxon_levels <- if (nzchar(params_taxon_levels)) {
+  trimws(strsplit(params_taxon_levels, ",", fixed = TRUE)[[1]])
+} else {
+  c("Kingdom", "Phylum", "Class", "Order", "Family", "Genus", "Species")
+}
+if (!params_data_to_analyse %in% c("raw", "pretrimmed", "trimmed", "none")) {
+  stop("data_to_analyse must be raw, pretrimmed, trimmed, or none.", call. = FALSE)
+}
+if (params_threads < 1L) stop("threads must be at least one.", call. = FALSE)
+if (params_min_amplicon_length > params_max_amplicon_length) stop("Minimum amplicon length exceeds maximum.", call. = FALSE)
+if (!file.exists(params_metadata_file)) stop("Metadata file not found: ", params_metadata_file, call. = FALSE)
+if (nzchar(params_genus_db) && !file.exists(params_genus_db)) stop("Taxonomy database not found: ", params_genus_db, call. = FALSE)
+if (nzchar(params_species_db) && !file.exists(params_species_db)) stop("Species database not found: ", params_species_db, call. = FALSE)
+
+required_packages <- c("dada2", "ggplot2", "ggpubr")
+missing_packages <- required_packages[!vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_packages)) stop("Required packages are unavailable: ", paste(missing_packages, collapse = ", "), call. = FALSE)
+
+analysis_parameters <- mget(ls(pattern = "^params_", envir = knitr::knit_global()), envir = knitr::knit_global())
+path <- normalizePath(params_proj_path, mustWork = TRUE)
+out_path <- file.path(path, "results", "dada2")
+dir.create(out_path, recursive = TRUE, showWarnings = FALSE)
+```
+
+## Input reads
+
+```{r discover-inputs, include=FALSE}
+read_metadata <- function(path) {
+  first_line <- readLines(path, n = 1L, warn = FALSE)
+  separator <- if (grepl("\t", first_line, fixed = TRUE)) "\t" else ","
+  metadata <- utils::read.table(
+    path, sep = separator, header = TRUE, row.names = 1,
+    check.names = FALSE, stringsAsFactors = FALSE, quote = "\"",
+    comment.char = ""
+  )
+  if (!all(c("fastq_1", "fastq_2") %in% names(metadata))) {
+    stop("Metadata must contain fastq_1 and fastq_2 columns.", call. = FALSE)
+  }
+  metadata
+}
+metadata <- read_metadata(params_metadata_file)
+accepted_samples <- rownames(metadata)
+if (anyDuplicated(accepted_samples) || any(!nzchar(accepted_samples))) stop("Metadata sample IDs must be unique and non-empty.", call. = FALSE)
+
+find_fastq_pairs <- function(project_path, mode) {
+  if (mode == "raw") {
+    input_dir <- file.path(project_path, "data")
+    forward <- sort(list.files(input_dir, pattern = "_L001_R1_001\\.fastq\\.gz$", full.names = TRUE))
+    reverse <- sort(list.files(input_dir, pattern = "_L001_R2_001\\.fastq\\.gz$", full.names = TRUE))
+    if (!length(forward)) {
+      forward <- sort(list.files(input_dir, pattern = "_R1.*\\.f(ast)?q\\.gz$", full.names = TRUE, ignore.case = TRUE))
+      reverse <- sort(list.files(input_dir, pattern = "_R2.*\\.f(ast)?q\\.gz$", full.names = TRUE, ignore.case = TRUE))
+    }
+  } else if (mode == "trimmed") {
+    input_dir <- file.path(project_path, "data", "trimmed")
+    forward <- sort(list.files(input_dir, pattern = "_val_1\\.fq\\.gz$", full.names = TRUE))
+    reverse <- sort(list.files(input_dir, pattern = "_val_2\\.fq\\.gz$", full.names = TRUE))
+  } else if (mode == "pretrimmed") {
+    input_dir <- file.path(project_path, "results", "trim_check")
+    forward <- sort(list.files(input_dir, pattern = "_L001_R1_001\\.fastq\\.trim\\.fastq\\.gz$", full.names = TRUE))
+    reverse <- sort(list.files(input_dir, pattern = "_L001_R2_001\\.fastq\\.trim\\.fastq\\.gz$", full.names = TRUE))
+  } else {
+    return(list(input_dir = NA_character_, forward = character(), reverse = character()))
+  }
+  list(input_dir = input_dir, forward = forward, reverse = reverse)
+}
+
+input_reads <- find_fastq_pairs(path, params_data_to_analyse)
+if (params_data_to_analyse == "none") knitr::knit_exit()
+if (!dir.exists(input_reads$input_dir)) stop("Input-read directory not found: ", input_reads$input_dir, call. = FALSE)
+if (!length(input_reads$forward) || length(input_reads$forward) != length(input_reads$reverse)) stop("Forward and reverse FASTQ collections are missing or unequal.", call. = FALSE)
+
+sample_from_filename <- function(path, mate) {
+  value <- basename(path)
+  value <- sub("\\.f(ast)?q(\\.gz)?$", "", value, ignore.case = TRUE)
+  value <- sub("_val_[12]$", "", value)
+  value <- sub(paste0("_R", mate, ".*$"), "", value)
+  value <- sub(paste0("_", mate, "$"), "", value)
+  value
+}
+forward_samples <- vapply(input_reads$forward, sample_from_filename, character(1), mate = 1)
+reverse_samples <- vapply(input_reads$reverse, sample_from_filename, character(1), mate = 2)
+if (!identical(forward_samples, reverse_samples)) stop("Sorted forward and reverse FASTQ files do not form matching sample pairs.", call. = FALSE)
+keep <- forward_samples %in% accepted_samples
+fnFs <- input_reads$forward[keep]
+fnRs <- input_reads$reverse[keep]
+sample.names <- forward_samples[keep]
+if (!length(sample.names)) stop("No FASTQ sample names matched metadata sample IDs.", call. = FALSE)
+metadata <- metadata[sample.names, , drop = FALSE]
+```
+
+`r length(sample.names)` paired-read samples matched the metadata and were retained for analysis.
+
+## Read-quality profiles
+
+```{r quality-profiles, fig.width=10, fig.height=5, results='asis'}
+set.seed(100)
+p_quality_forward <- dada2::plotQualityProfile(fnFs, n = 500000, aggregate = TRUE)
+p_quality_reverse <- dada2::plotQualityProfile(fnRs, n = 500000, aggregate = TRUE)
+quality_pdf <- file.path(out_path, "1_quality_profiles.pdf")
+grDevices::pdf(quality_pdf, height = 7, width = 7, onefile = TRUE)
+print(p_quality_forward); print(p_quality_reverse)
+grDevices::dev.off()
+print(ggpubr::ggarrange(p_quality_forward, p_quality_reverse, nrow = 1, ncol = 2, labels = "AUTO"))
+```
+
+**Figure 1.** Base-quality distributions by position for forward and reverse reads. The complete plots are provided in `r basename(quality_pdf)`.
+
+## Filtering and truncation
+
+```{r filter-reads, include=FALSE}
+filtered_dir <- file.path(out_path, "2_filtered_strict")
+dir.create(filtered_dir, recursive = TRUE, showWarnings = FALSE)
+filtFs <- file.path(filtered_dir, paste0(sample.names, "_F_filt.fastq"))
+filtRs <- file.path(filtered_dir, paste0(sample.names, "_R_filt.fastq"))
+filter_cache <- file.path(filtered_dir, "filtered_trimmed.rds")
+if (file.exists(filter_cache)) {
+  filter_rslt <- readRDS(filter_cache)
+} else {
+  filter_rslt <- dada2::filterAndTrim(
+    fnFs, filtFs, fnRs, filtRs,
+    truncLen = c(params_read1_trunc_len, params_read2_trunc_len),
+    truncQ = c(params_trunc_q_read1, params_trunc_q_read2),
+    maxEE = c(params_max_exp_errors_per_read1, params_max_exp_errors_per_read2),
+    compress = TRUE, rm.phix = TRUE, multithread = params_threads
+  )
+  saveRDS(filter_rslt, filter_cache)
+}
+tracking_table <- filter_rslt[filter_rslt[, "reads.out"] > 0, , drop = FALSE]
+retained_samples <- rownames(tracking_table)
+retained_index <- match(retained_samples, basename(fnFs))
+if (anyNA(retained_index)) {
+  # DADA2 may use full paths as row names depending on version.
+  retained_index <- match(retained_samples, fnFs)
+}
+if (anyNA(retained_index)) stop("Could not align filter results to input FASTQ files.", call. = FALSE)
+fnFs <- fnFs[retained_index]
+fnRs <- fnRs[retained_index]
+sample.names <- sample.names[retained_index]
+```
+
+## Error models
+
+```{r error-models, fig.width=10, fig.height=5, results='asis'}
+existing <- file.exists(fnFs) & file.exists(fnRs)
+fnFs <- fnFs[existing]; fnRs <- fnRs[existing]; sample.names <- sample.names[existing]
+if (!length(fnFs)) stop("No filtered paired FASTQ files remain.", call. = FALSE)
+error_dir <- file.path(out_path, "3_error_model")
+dir.create(error_dir, recursive = TRUE, showWarnings = FALSE)
+error_cache <- file.path(error_dir, "error_models.rda")
+if (file.exists(error_cache)) {
+  load(error_cache)
+} else {
+  errF <- dada2::learnErrors(fnFs, multithread = params_threads)
+  errR <- dada2::learnErrors(fnRs, multithread = params_threads)
+  save(errF, errR, file = error_cache)
+}
+p_error_forward <- dada2::plotErrors(errF, nominalQ = TRUE)
+p_error_reverse <- dada2::plotErrors(errR, nominalQ = TRUE)
+error_pdf <- file.path(error_dir, "error_rates.pdf")
+grDevices::pdf(error_pdf, height = 7, width = 7, onefile = TRUE)
+print(p_error_forward); print(p_error_reverse)
+grDevices::dev.off()
+print(ggpubr::ggarrange(p_error_forward, p_error_reverse, nrow = 1, ncol = 2, labels = "AUTO"))
+```
+
+**Figure 2.** Observed and fitted error probabilities for forward and reverse reads.
+
+## ASV inference and read-pair merging
+
+```{r infer-and-merge, include=FALSE}
+merge_dir <- file.path(out_path, "4_derep_merge")
+dir.create(merge_dir, recursive = TRUE, showWarnings = FALSE)
+merge_cache <- file.path(merge_dir, "derep_merge.rda")
+if (file.exists(merge_cache)) {
+  load(merge_cache)
+} else {
+  derepFs <- dada2::derepFastq(fnFs, n = 1e4)
+  derepRs <- dada2::derepFastq(fnRs, n = 1e4)
+  names(derepFs) <- sample.names; names(derepRs) <- sample.names
+  dadaFs <- dada2::dada(derepFs, err = errF, multithread = params_threads, pool = FALSE)
+  dadaRs <- dada2::dada(derepRs, err = errR, multithread = params_threads, pool = FALSE)
+  mergers <- dada2::mergePairs(dadaFs, derepFs, dadaRs, derepRs, verbose = TRUE)
+  save(dadaFs, dadaRs, mergers, file = merge_cache)
+}
+getN <- function(x) sum(dada2::getUniques(x))
+tracking_table <- cbind(
+  tracking_table,
+  DenoisedR1 = vapply(dadaFs, getN, numeric(1)),
+  DenoisedR2 = vapply(dadaRs, getN, numeric(1)),
+  Merged = vapply(mergers, getN, numeric(1))
+)
+```
+
+## ASV lengths
+
+```{r asv-lengths, fig.width=7, fig.height=7, results='asis'}
+seqtab <- dada2::makeSequenceTable(mergers)
+reads_by_length <- tapply(colSums(seqtab), nchar(colnames(seqtab)), sum)
+length_df <- data.frame(length = as.numeric(names(reads_by_length)), count = as.numeric(reads_by_length))
+p_length <- ggplot2::ggplot(length_df, ggplot2::aes(x = .data$length, y = .data$count)) +
+  ggplot2::geom_col() + ggplot2::theme_classic() +
+  ggplot2::labs(x = "ASV length", y = "Reads")
+length_pdf <- file.path(out_path, "5_reads_per_seqlen.pdf")
+ggplot2::ggsave(length_pdf, p_length, height = 7, width = 7)
+print(p_length)
+```
+
+```{r length-filter, include=FALSE}
+n_asv_before_length <- ncol(seqtab)
+asv_length <- nchar(colnames(seqtab))
+keep_length <- asv_length >= params_min_amplicon_length & asv_length <= params_max_amplicon_length
+seqtab <- seqtab[, keep_length, drop = FALSE]
+n_asv_after_length <- ncol(seqtab)
+saveRDS(seqtab, file.path(out_path, "6_seqtab_strict.rds"))
+```
+
+`r n_asv_before_length - n_asv_after_length` of `r n_asv_before_length` ASVs were outside the configured range of `r params_min_amplicon_length` to `r params_max_amplicon_length` bases and were removed.
+
+## Chimera removal
+
+```{r chimera-removal, include=FALSE}
+seqtab.nochim <- dada2::removeBimeraDenovo(
+  seqtab, method = "consensus", verbose = TRUE,
+  multithread = params_threads
+)
+n_asv_before_chimera <- ncol(seqtab)
+n_asv_after_chimera <- ncol(seqtab.nochim)
+read_fraction_nonchimera <- sum(seqtab.nochim) / sum(seqtab)
+saveRDS(seqtab.nochim, file.path(out_path, "6_seqtab_nochim_raw.rds"))
+utils::write.table(
+  as.data.frame(t(seqtab.nochim)),
+  file.path(out_path, "6_seqtab_nochim_t.txt"),
+  col.names = NA, row.names = TRUE, sep = "\t", quote = FALSE
+)
+```
+
+`r n_asv_before_chimera - n_asv_after_chimera` of `r n_asv_before_chimera` candidate ASVs were removed as putative chimeras. The retained ASVs account for `r scales::percent(read_fraction_nonchimera, accuracy = 0.1)` of reads in the length-filtered table.
+
+## Read tracking
+
+```{r read-tracking, results='asis'}
+tracking_table <- cbind(tracking_table, NoChimera = rowSums(seqtab.nochim))
+tracking_table <- tracking_table[rownames(seqtab.nochim), , drop = FALSE]
+tracking_file <- file.path(out_path, "7_tracking_table.tsv")
+utils::write.table(tracking_table, tracking_file, sep = "\t", quote = FALSE, col.names = NA)
+cat(knitr::kable(tracking_table, row.names = TRUE), sep = "\n")
+```
+
+The full read-tracking table is available in `r basename(tracking_file)`.
+
+## Taxonomy assignment
+
+```{r taxonomy, include=FALSE}
+set.seed(100)
+if (nzchar(params_genus_db)) {
+  taxa <- dada2::assignTaxonomy(
+    seqs = seqtab.nochim,
+    refFasta = params_genus_db,
+    taxLevels = params_taxon_levels,
+    multithread = params_threads
+  )
+} else {
+  taxa <- matrix(nrow = ncol(seqtab.nochim), ncol = 0, dimnames = list(colnames(seqtab.nochim), NULL))
+}
+if (nzchar(params_species_db) && ncol(taxa)) {
+  taxa.species <- dada2::addSpecies(taxa, params_species_db, allowMultiple = TRUE, n = 1e4)
+} else {
+  taxa.species <- taxa
+}
+utils::write.table(seqtab.nochim, file.path(out_path, "9_asvs.txt"), sep = "\t", quote = FALSE, col.names = NA)
+if (ncol(taxa.species)) {
+  utils::write.table(taxa.species, file.path(out_path, "9_taxa.txt"), sep = "\t", quote = FALSE, col.names = NA)
+}
+```
+
+The non-chimeric ASV count table is provided in `9_asvs.txt`, taxonomy assignments in `9_taxa.txt`, and the transposed ASV table in `6_seqtab_nochim_t.txt`.
+
+## Positive-control summary
+
+```{r positive-control, eval=length(params_pos_control_name) > 0, results='asis'}
+missing_controls <- setdiff(params_pos_control_name, rownames(seqtab.nochim))
+if (length(missing_controls)) warning("Configured positive controls absent from sequence table: ", paste(missing_controls, collapse = ", "))
+control_samples <- intersect(params_pos_control_name, rownames(seqtab.nochim))
+if (length(control_samples)) {
+  control_counts <- if (length(control_samples) == 1L) {
+    seqtab.nochim[control_samples, ]
+  } else {
+    colSums(seqtab.nochim[control_samples, , drop = FALSE])
+  }
+  control_counts <- sort(control_counts[control_counts > 0], decreasing = TRUE)
+  control_taxa <- if (nzchar(params_genus_db)) {
+    temp <- dada2::assignTaxonomy(control_counts, params_genus_db, taxLevels = params_taxon_levels, multithread = params_threads)
+    if (nzchar(params_species_db)) dada2::addSpecies(temp, params_species_db, allowMultiple = TRUE, n = 1e4) else temp
+  } else matrix(nrow = length(control_counts), ncol = 0)
+  utils::write.table(control_counts, file.path(out_path, "8_mock_asvs_raw.txt"), sep = "\t", quote = FALSE, col.names = NA)
+  if (ncol(control_taxa)) utils::write.table(control_taxa, file.path(out_path, "8_mock_taxa_raw.txt"), sep = "\t", quote = FALSE, col.names = NA)
+  control_summary <- data.frame(ASV = names(control_counts), Count = as.numeric(control_counts), control_taxa, check.names = FALSE)
+  cat(knitr::kable(utils::head(control_summary, 30), row.names = FALSE), sep = "\n")
+}
+```
+
+The original report embedded expected ATCC and Zymo compositions directly in the analysis code. This replacement exports the observed positive-control counts and assignments but does not infer which commercial standard was used. Reference compositions should be supplied explicitly in a separate validated file if comparison plots are required.
+
+## Reusable analysis state
+
+```{r save-state, include=FALSE}
+analysis_rda <- file.path(out_path, "dada2_analysis.rda")
+save(
+  list = setdiff(ls(), "params"),
+  file = analysis_rda
+)
+```
+
+## Library versions
+
+```{r session-info, results='markup'}
+print(sessionInfo())
+if (length(warnings())) print(warnings())
+```

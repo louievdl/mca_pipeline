@@ -1,0 +1,75 @@
+### `r sub("_bar2$", "", names(ps2_gg_plots)[i])`
+
+```{r render-relative-abundance-widget, fig.width=10, fig.height=4.4, results='asis', warning=FALSE, message=FALSE, echo=FALSE}
+required_objects <- c(
+  "i", "ps2_gg_plots", "ps2_gg_heatmaps", "params_varsubj"
+)
+missing_objects <- required_objects[
+  !vapply(required_objects, exists, logical(1), inherits = TRUE)
+]
+if (length(missing_objects)) {
+  stop(
+    "rel_abund_plot_child.Rmd requires the following parent objects: ",
+    paste(missing_objects, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+if (length(i) != 1L || is.na(i) || i != as.integer(i) ||
+    i < 1L || i > length(ps2_gg_plots)) {
+  stop("i must identify one valid entry in ps2_gg_plots.", call. = FALSE)
+}
+if (!is.list(ps2_gg_plots) || is.null(names(ps2_gg_plots))) {
+  stop("ps2_gg_plots must be a named list.", call. = FALSE)
+}
+relative_abundance_plot <- ps2_gg_plots[[i]]
+if (!inherits(relative_abundance_plot, "ggplot")) {
+  stop(
+    "ps2_gg_plots[[i]] must inherit from ggplot; received class: ",
+    paste(class(relative_abundance_plot), collapse = "/"),
+    call. = FALSE
+  )
+}
+if (!requireNamespace("plotly", quietly = TRUE)) {
+  stop("The plotly package is required by rel_abund_plot_child.Rmd.", call. = FALSE)
+}
+
+interactive_plot <- plotly::ggplotly(
+  relative_abundance_plot +
+    ggplot2::theme(
+      legend.position = "none",
+      axis.text.x = ggplot2::element_blank()
+    ),
+  tooltip = c("label", "label1", "label2")
+)
+print(interactive_plot)
+```
+
+The interactive plot includes all retained samples, organised using `r params_varsubj`. The corresponding complete static plots are available in `2_rel_abundance_by_taxon.pdf`.
+
+```{r render-relative-abundance-heatmap, fig.width=12, fig.height=8, warning=FALSE, message=FALSE, echo=FALSE}
+plot_name <- names(ps2_gg_plots)[[i]]
+heatmap_name <- sub("_bar2$", "_ra_heatmap", plot_name)
+
+if (!is.list(ps2_gg_heatmaps) || is.null(names(ps2_gg_heatmaps))) {
+  stop("ps2_gg_heatmaps must be a named list.", call. = FALSE)
+}
+if (!heatmap_name %in% names(ps2_gg_heatmaps)) {
+  stop(
+    "No matching heatmap named '", heatmap_name,
+    "' was found for relative-abundance plot '", plot_name, "'.",
+    call. = FALSE
+  )
+}
+relative_abundance_heatmap <- ps2_gg_heatmaps[[heatmap_name]]
+if (!inherits(relative_abundance_heatmap, c("ggplot", "grob", "gtable", "ggarrange"))) {
+  stop(
+    "The matching heatmap is not a ggplot/grid-compatible object; received class: ",
+    paste(class(relative_abundance_heatmap), collapse = "/"),
+    call. = FALSE
+  )
+}
+print(relative_abundance_heatmap)
+```
+
+The complete heatmap collection is available in `2_rel_abundance_by_taxon_heatmaps.pdf`.

@@ -1,0 +1,691 @@
+---
+title: "Introductory DADA2, phyloseq and DESeq2 workflow"
+author: "Louie van de Lagemaat"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    self_contained: true
+params:
+  fastq_dir: "fastq"
+  metadata_file: "metadata.csv"
+  taxonomy_training_file: "silva_nr_v138_train_set.fa.gz"
+  species_assignment_file: "silva_species_assignment_v138.fa.gz"
+  output_dir: "results"
+  forward_pattern: "_R1.fastq.gz$"
+  reverse_pattern: "_R2.fastq.gz$"
+  sample_name_pattern: "_R1.fastq.gz$"
+  trunc_len_forward: 240
+  trunc_len_reverse: 160
+  max_ee_forward: 2
+  max_ee_reverse: 2
+  min_asv_length: 250
+  max_asv_length: 300
+  threads: 1
+  group_variable: "treatment"
+  reference_level: "C1"
+  comparison_level: "C2"
+  prevalence_fraction: 0.05
+  minimum_sample_reads: 1000
+  fdr_threshold: 0.05
+---
+
+# Purpose
+
+This document is a worked starting point for paired-end amplicon data. It shows how to:
+
+1. inspect and filter FASTQ reads with **DADA2**;
+2. infer amplicon sequence variants (ASVs), merge read pairs and remove chimeras;
+3. assign taxonomy;
+4. combine counts, taxonomy and sample metadata in a **phyloseq** object;
+5. inspect sequencing depth, prevalence and taxonomic composition;
+6. calculate alpha and beta diversity; and
+7. perform an illustrative **DESeq2** differential-abundance analysis.
+
+The values in the YAML header are examples, not universal defaults. Primer removal should normally occur before this workflow. Truncation lengths must retain enough forward/reverse overlap for the expected amplicon.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+
+required_packages <- c("dada2", "phyloseq", "ggplot2", "vegan", "DESeq2")
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+if (length(missing_packages)) {
+  stop(
+    "Install the following packages before knitting: ",
+    paste(missing_packages, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+params_fastq_dir <- normalizePath(params$fastq_dir, mustWork = TRUE)
+params_metadata_file <- normalizePath(params$metadata_file, mustWork = TRUE)
+params_taxonomy_training_file <- normalizePath(params$taxonomy_training_file, mustWork = TRUE)
+params_species_assignment_file <- if (nzchar(params$species_assignment_file)) {
+  normalizePath(params$species_assignment_file, mustWork = TRUE)
+} else ""
+params_output_dir <- normalizePath(params$output_dir, mustWork = FALSE)
+params_forward_pattern <- params$forward_pattern
+params_reverse_pattern <- params$reverse_pattern
+params_sample_name_pattern <- params$sample_name_pattern
+params_trunc_len_forward <- as.integer(params$trunc_len_forward)
+params_trunc_len_reverse <- as.integer(params$trunc_len_reverse)
+params_max_ee_forward <- as.numeric(params$max_ee_forward)
+params_max_ee_reverse <- as.numeric(params$max_ee_reverse)
+params_min_asv_length <- as.integer(params$min_asv_length)
+params_max_asv_length <- as.integer(params$max_asv_length)
+params_threads <- as.integer(params$threads)
+params_group_variable <- params$group_variable
+params_reference_level <- params$reference_level
+params_comparison_level <- params$comparison_level
+params_prevalence_fraction <- as.numeric(params$prevalence_fraction)
+params_minimum_sample_reads <- as.numeric(params$minimum_sample_reads)
+params_fdr_threshold <- as.numeric(params$fdr_threshold)
+
+dir.create(params_output_dir, recursive = TRUE, showWarnings = FALSE)
+filtered_dir <- file.path(params_output_dir, "filtered_fastq")
+dir.create(filtered_dir, recursive = TRUE, showWarnings = FALSE)
+```
+
+# 1. Discover and match FASTQ files
+
+```{r discover-fastqs}
+forward_files <- sort(list.files(
+  params_fastq_dir,
+  pattern = params_forward_pattern,
+  full.names = TRUE
+))
+reverse_files <- sort(list.files(
+  params_fastq_dir,
+  pattern = params_reverse_pattern,
+  full.names = TRUE
+))
+
+if (!length(forward_files) || length(forward_files) != length(reverse_files)) {
+  stop("Forward and reverse FASTQ files are absent or unequal in number.")
+}
+
+sample_names <- sub(
+  params_sample_name_pattern,
+  "",
+  basename(forward_files)
+)
+if (anyDuplicated(sample_names)) stop("Derived sample names are not unique.")
+
+forward_samples <- sub(params_forward_pattern, "", basename(forward_files))
+reverse_samples <- sub(params_reverse_pattern, "", basename(reverse_files))
+if (!identical(forward_samples, reverse_samples)) {
+  stop("Sorted forward and reverse FASTQ files do not form matching pairs.")
+}
+
+data.frame(
+  sample = sample_names,
+  forward = basename(forward_files),
+  reverse = basename(reverse_files)
+)
+```
+
+# 2. Inspect read quality
+
+Inspect several samples across the run rather than relying on one file. The examples below show the first available pair.
+
+```{r quality-profiles, fig.width=10, fig.height=5}
+dada2::plotQualityProfile(forward_files[[1]])
+dada2::plotQualityProfile(reverse_files[[1]])
+```
+
+Choose truncation lengths where quality declines, while preserving sufficient overlap. For an expected amplicon length of 300 bp, for example, 240 bp forward plus 160 bp reverse provides 100 bp of theoretical overlap before accounting for primer removal or biological length variation.
+
+# 3. Filter reads
+
+```{r filter-reads}
+filtered_forward <- file.path(
+  filtered_dir,
+  paste0(sample_names, "_F_filt.fastq.gz")
+)
+filtered_reverse <- file.path(
+  filtered_dir,
+  paste0(sample_names, "_R_filt.fastq.gz")
+)
+
+filter_summary <- dada2::filterAndTrim(
+  forward_files,
+  filtered_forward,
+  reverse_files,
+  filtered_reverse,
+  truncLen = c(params_trunc_len_forward, params_trunc_len_reverse),
+  maxEE = c(params_max_ee_forward, params_max_ee_reverse),
+  truncQ = 2,
+  rm.phix = TRUE,
+  compress = TRUE,
+  multithread = params_threads
+)
+filter_summary
+```
+
+`maxEE` is usually more interpretable than a simple average-quality threshold because it limits the expected number of errors in each retained read. Compare retention across samples and investigate samples with unusually low filtering success.
+
+# 4. Learn error models
+
+```{r learn-errors, fig.width=10, fig.height=5}
+error_forward <- dada2::learnErrors(
+  filtered_forward,
+  multithread = params_threads
+)
+error_reverse <- dada2::learnErrors(
+  filtered_reverse,
+  multithread = params_threads
+)
+
+dada2::plotErrors(error_forward, nominalQ = TRUE)
+dada2::plotErrors(error_reverse, nominalQ = TRUE)
+```
+
+The observed error frequencies should broadly follow the fitted curves. Poor fits can indicate limited data, poor read quality, residual primers, or unsuitable filtering settings.
+
+# 5. Dereplicate and infer ASVs
+
+```{r infer-asvs}
+derep_forward <- dada2::derepFastq(filtered_forward)
+derep_reverse <- dada2::derepFastq(filtered_reverse)
+names(derep_forward) <- sample_names
+names(derep_reverse) <- sample_names
+
+dada_forward <- dada2::dada(
+  derep_forward,
+  err = error_forward,
+  multithread = params_threads
+)
+dada_reverse <- dada2::dada(
+  derep_reverse,
+  err = error_reverse,
+  multithread = params_threads
+)
+```
+
+# 6. Merge read pairs and construct the sequence table
+
+```{r merge-and-build-table}
+merged_pairs <- dada2::mergePairs(
+  dada_forward,
+  derep_forward,
+  dada_reverse,
+  derep_reverse,
+  verbose = TRUE
+)
+
+sequence_table <- dada2::makeSequenceTable(merged_pairs)
+dim(sequence_table)
+table(nchar(dada2::getSequences(sequence_table)))
+```
+
+If few reads merge, check whether the combined retained read length provides enough overlap for the amplicon. Unexpected sequence lengths may also indicate residual primers, non-specific products, or merging artefacts.
+
+```{r length-filter}
+asv_lengths <- nchar(colnames(sequence_table))
+keep_length <- asv_lengths >= params_min_asv_length &
+  asv_lengths <= params_max_asv_length
+sequence_table_length_filtered <- sequence_table[, keep_length, drop = FALSE]
+```
+
+Length filtering should be based on the expected amplified region, not copied blindly from this example.
+
+# 7. Remove chimeras
+
+```{r remove-chimeras}
+sequence_table_nochim <- dada2::removeBimeraDenovo(
+  sequence_table_length_filtered,
+  method = "consensus",
+  multithread = params_threads,
+  verbose = TRUE
+)
+
+dim(sequence_table_nochim)
+chimera_read_retention <- sum(sequence_table_nochim) /
+  sum(sequence_table_length_filtered)
+chimera_read_retention
+```
+
+A large loss of ASV labels can coexist with good read retention because many chimeric ASVs are rare. If more than roughly 20% of reads are removed, verify primer removal, amplicon length and merging behaviour.
+
+# 8. Track read retention
+
+```{r track-reads}
+count_uniques <- function(x) sum(dada2::getUniques(x))
+
+read_tracking <- cbind(
+  filter_summary,
+  denoised_forward = vapply(dada_forward, count_uniques, numeric(1)),
+  denoised_reverse = vapply(dada_reverse, count_uniques, numeric(1)),
+  merged = vapply(merged_pairs, count_uniques, numeric(1)),
+  nonchim = rowSums(sequence_table_nochim)
+)
+rownames(read_tracking) <- sample_names
+read_tracking
+
+utils::write.table(
+  read_tracking,
+  file.path(params_output_dir, "read_tracking.tsv"),
+  sep = "\t",
+  quote = FALSE,
+  col.names = NA
+)
+```
+
+# 9. Assign taxonomy
+
+```{r assign-taxonomy}
+taxonomy <- dada2::assignTaxonomy(
+  sequence_table_nochim,
+  params_taxonomy_training_file,
+  multithread = params_threads
+)
+
+if (nzchar(params_species_assignment_file)) {
+  taxonomy <- dada2::addSpecies(
+    taxonomy,
+    params_species_assignment_file
+  )
+}
+```
+
+Species assignment by exact matching is conservative and database-dependent. An unassigned species does not imply that the higher-rank assignment is invalid.
+
+```{r save-dada2-outputs}
+utils::write.table(
+  sequence_table_nochim,
+  file.path(params_output_dir, "asv_counts.tsv"),
+  sep = "\t",
+  quote = FALSE,
+  col.names = NA
+)
+utils::write.table(
+  taxonomy,
+  file.path(params_output_dir, "taxonomy.tsv"),
+  sep = "\t",
+  quote = FALSE,
+  col.names = NA
+)
+saveRDS(sequence_table_nochim, file.path(params_output_dir, "sequence_table_nochim.rds"))
+saveRDS(taxonomy, file.path(params_output_dir, "taxonomy.rds"))
+```
+
+# 10. Build a phyloseq object
+
+The metadata file must have samples in rows. Its first column must contain identifiers matching the DADA2 sample names.
+
+```{r build-phyloseq}
+metadata <- utils::read.csv(
+  params_metadata_file,
+  row.names = 1,
+  check.names = FALSE,
+  stringsAsFactors = FALSE
+)
+
+shared_samples <- intersect(rownames(sequence_table_nochim), rownames(metadata))
+if (!length(shared_samples)) stop("No sample IDs are shared by counts and metadata.")
+if (length(shared_samples) < nrow(sequence_table_nochim)) {
+  warning("Some DADA2 samples lack metadata and will be omitted.")
+}
+
+sequence_table_nochim <- sequence_table_nochim[shared_samples, , drop = FALSE]
+metadata <- metadata[shared_samples, , drop = FALSE]
+
+physeq <- phyloseq::phyloseq(
+  phyloseq::otu_table(sequence_table_nochim, taxa_are_rows = FALSE),
+  phyloseq::tax_table(taxonomy[colnames(sequence_table_nochim), , drop = FALSE]),
+  phyloseq::sample_data(metadata)
+)
+physeq
+```
+
+Useful checks include:
+
+```{r inspect-phyloseq}
+phyloseq::sample_variables(physeq)
+phyloseq::nsamples(physeq)
+phyloseq::ntaxa(physeq)
+phyloseq::rank_names(physeq)
+```
+
+# 11. Inspect sequencing depth
+
+Low sequencing depth can reflect technical failure, but it can also reflect biology, for example after antibiotic treatment. Do not remove samples solely by applying an arbitrary threshold without reviewing the experimental context.
+
+```{r sequencing-depth, fig.width=8, fig.height=5}
+depth_table <- data.frame(
+  sample_id = phyloseq::sample_names(physeq),
+  reads = phyloseq::sample_sums(physeq),
+  as(phyloseq::sample_data(physeq), "data.frame"),
+  row.names = NULL,
+  check.names = FALSE
+)
+
+summary(depth_table$reads)
+
+ggplot2::ggplot(depth_table, ggplot2::aes(x = .data$reads)) +
+  ggplot2::geom_histogram(bins = 30, colour = "black", fill = "grey75") +
+  ggplot2::geom_vline(
+    xintercept = params_minimum_sample_reads,
+    linetype = 2
+  ) +
+  ggplot2::labs(
+    title = "Distribution of sample sequencing depth",
+    x = "Reads",
+    y = "Samples"
+  ) +
+  ggplot2::theme_classic()
+```
+
+To inspect samples below the example threshold:
+
+```{r identify-low-depth}
+depth_table[depth_table$reads < params_minimum_sample_reads, , drop = FALSE]
+```
+
+No samples are removed automatically here. Record and justify any exclusions.
+
+# 12. Remove non-target taxa
+
+The exact taxonomy strings depend on the database. Inspect the observed values before filtering.
+
+```{r taxonomic-cleaning}
+taxonomy_frame <- as.data.frame(
+  phyloseq::tax_table(physeq),
+  stringsAsFactors = FALSE
+)
+
+keep_taxa <- rep(TRUE, nrow(taxonomy_frame))
+if ("Kingdom" %in% names(taxonomy_frame)) {
+  keep_taxa <- keep_taxa & taxonomy_frame$Kingdom == "Bacteria"
+}
+if ("Family" %in% names(taxonomy_frame)) {
+  keep_taxa <- keep_taxa &
+    (is.na(taxonomy_frame$Family) |
+       !tolower(taxonomy_frame$Family) %in% "mitochondria")
+}
+if ("Class" %in% names(taxonomy_frame)) {
+  keep_taxa <- keep_taxa &
+    (is.na(taxonomy_frame$Class) |
+       !tolower(taxonomy_frame$Class) %in% "chloroplast")
+}
+if ("Phylum" %in% names(taxonomy_frame)) {
+  keep_taxa <- keep_taxa &
+    (is.na(taxonomy_frame$Phylum) |
+       !taxonomy_frame$Phylum %in% "Cyanobacteria/Chloroplast")
+}
+physeq_clean <- phyloseq::prune_taxa(keep_taxa, physeq)
+physeq_clean
+```
+
+# 13. Examine ASV prevalence
+
+```{r prevalence, fig.width=9, fig.height=6}
+otu_matrix <- as(phyloseq::otu_table(physeq_clean), "matrix")
+if (!phyloseq::taxa_are_rows(physeq_clean)) otu_matrix <- t(otu_matrix)
+
+prevalence <- rowSums(otu_matrix > 0)
+prevalence_table <- data.frame(
+  Prevalence = prevalence,
+  PrevalenceFraction = prevalence / phyloseq::nsamples(physeq_clean),
+  TotalAbundance = phyloseq::taxa_sums(physeq_clean),
+  as.data.frame(phyloseq::tax_table(physeq_clean)),
+  check.names = FALSE
+)
+
+ggplot2::ggplot(
+  prevalence_table,
+  ggplot2::aes(x = .data$TotalAbundance, y = .data$PrevalenceFraction)
+) +
+  ggplot2::geom_hline(
+    yintercept = params_prevalence_fraction,
+    alpha = 0.5,
+    linetype = 2
+  ) +
+  ggplot2::geom_point(size = 1.5, alpha = 0.7) +
+  ggplot2::scale_x_log10() +
+  ggplot2::labs(x = "Total abundance", y = "Fraction of samples") +
+  ggplot2::theme_classic()
+```
+
+An example prevalence filter is:
+
+```{r apply-prevalence-filter}
+prevalence_threshold <- ceiling(
+  params_prevalence_fraction * phyloseq::nsamples(physeq_clean)
+)
+taxa_to_keep <- names(prevalence)[prevalence >= prevalence_threshold]
+physeq_prevalence <- phyloseq::prune_taxa(taxa_to_keep, physeq_clean)
+```
+
+Prevalence filtering is analysis-dependent. It can improve power by reducing the multiple-testing burden, but aggressive filtering can remove biologically important rare taxa.
+
+# 14. Relative-abundance summaries
+
+Relative abundance is useful for visualisation but should not replace raw counts in DESeq2.
+
+```{r relative-abundance, fig.width=10, fig.height=6}
+physeq_relative <- phyloseq::transform_sample_counts(
+  physeq_prevalence,
+  function(counts) counts / sum(counts)
+)
+
+physeq_phylum <- phyloseq::tax_glom(
+  physeq_relative,
+  taxrank = "Phylum",
+  NArm = FALSE
+)
+phylum_long <- phyloseq::psmelt(physeq_phylum)
+
+ggplot2::ggplot(
+  phylum_long,
+  ggplot2::aes(x = .data$Sample, y = .data$Abundance, fill = .data$Phylum)
+) +
+  ggplot2::geom_col(width = 1) +
+  ggplot2::labs(title = "Relative abundance by phylum", x = NULL, y = "Relative abundance") +
+  ggplot2::theme_classic() +
+  ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 90, hjust = 1))
+```
+
+# 15. Alpha diversity
+
+```{r alpha-diversity, fig.width=8, fig.height=5}
+alpha_diversity <- phyloseq::estimate_richness(
+  physeq_prevalence,
+  measures = c("Observed", "Shannon")
+)
+alpha_table <- cbind(
+  data.frame(sample_id = rownames(alpha_diversity)),
+  as(phyloseq::sample_data(physeq_prevalence), "data.frame")[rownames(alpha_diversity), , drop = FALSE],
+  alpha_diversity,
+  row.names = NULL
+)
+
+if (!params_group_variable %in% names(alpha_table)) {
+  stop("Configured group_variable is absent from sample metadata.")
+}
+
+ggplot2::ggplot(
+  alpha_table,
+  ggplot2::aes(x = .data[[params_group_variable]], y = .data$Shannon)
+) +
+  ggplot2::geom_boxplot(outlier.shape = NA) +
+  ggplot2::geom_jitter(width = 0.15, height = 0) +
+  ggplot2::labs(x = params_group_variable, y = "Shannon diversity") +
+  ggplot2::theme_classic()
+```
+
+A Kruskal-Wallis example is:
+
+```{r alpha-test}
+stats::kruskal.test(
+  alpha_table$Shannon,
+  factor(alpha_table[[params_group_variable]])
+)
+```
+
+For repeated measures, blocking, interactions or covariate adjustment, use a model appropriate to that design rather than an unadjusted Kruskal-Wallis test.
+
+# 16. Beta diversity
+
+```{r beta-diversity, fig.width=8, fig.height=6}
+bray_ordination <- phyloseq::ordinate(
+  physeq_prevalence,
+  method = "PCoA",
+  distance = "bray"
+)
+
+phyloseq::plot_ordination(
+  physeq_prevalence,
+  bray_ordination,
+  color = params_group_variable,
+  axes = c(1, 2)
+) +
+  ggplot2::geom_point(size = 2) +
+  ggplot2::labs(
+    title = "PCoA of Bray-Curtis dissimilarity",
+    colour = params_group_variable
+  ) +
+  ggplot2::theme_classic()
+```
+
+Use PERMANOVA to test the association between metadata and a distance matrix. First inspect multivariate dispersion, because a significant PERMANOVA result can reflect differences in dispersion as well as centroid location.
+
+```{r permanova}
+metadata_for_test <- as(phyloseq::sample_data(physeq_prevalence), "data.frame")
+bray_distance <- phyloseq::distance(physeq_prevalence, method = "bray")
+permanova_formula <- stats::as.formula(
+  paste("bray_distance ~", params_group_variable)
+)
+vegan::adonis2(
+  permanova_formula,
+  data = metadata_for_test,
+  permutations = 999
+)
+
+dispersion <- vegan::betadisper(
+  bray_distance,
+  group = factor(metadata_for_test[[params_group_variable]])
+)
+stats::anova(dispersion)
+```
+
+# 17. Rarefaction: optional, not a default preprocessing step
+
+Rarefaction discards reads to equalise library sizes. It can be useful for sensitivity analyses and some richness comparisons, but it is generally unsuitable before DESeq2 because DESeq2 models raw counts with size-factor normalisation.
+
+If a rarefied sensitivity analysis is required:
+
+```{r rarefaction-example, eval=FALSE}
+set.seed(1)
+physeq_rarefied <- phyloseq::rarefy_even_depth(
+  physeq_prevalence,
+  sample.size = min(phyloseq::sample_sums(physeq_prevalence)),
+  rngseed = 1,
+  replace = FALSE
+)
+```
+
+# 18. Illustrative DESeq2 differential-abundance analysis
+
+DESeq2 must receive untransformed counts, not relative abundances or rarefied counts. The example below uses prevalence-filtered raw counts.
+
+```{r deseq2-analysis}
+sample_data_frame <- as(phyloseq::sample_data(physeq_prevalence), "data.frame")
+if (!params_group_variable %in% names(sample_data_frame)) {
+  stop("Configured group_variable is absent from sample metadata.")
+}
+sample_data_frame[[params_group_variable]] <- stats::relevel(
+  factor(sample_data_frame[[params_group_variable]]),
+  ref = params_reference_level
+)
+phyloseq::sample_data(physeq_prevalence) <- phyloseq::sample_data(sample_data_frame)
+
+design_formula <- stats::reformulate(params_group_variable)
+deseq_data <- phyloseq::phyloseq_to_deseq2(
+  physeq_prevalence,
+  design_formula
+)
+
+deseq_data <- DESeq2::DESeq(
+  deseq_data,
+  test = "Wald",
+  fitType = "parametric",
+  sfType = "poscounts"
+)
+
+deseq_results <- DESeq2::results(
+  deseq_data,
+  contrast = c(
+    params_group_variable,
+    params_comparison_level,
+    params_reference_level
+  ),
+  alpha = params_fdr_threshold
+)
+
+result_table <- cbind(
+  as.data.frame(deseq_results),
+  as(phyloseq::tax_table(physeq_prevalence)[rownames(deseq_results), ], "matrix")
+)
+result_table <- result_table[order(result_table$padj), , drop = FALSE]
+significant_results <- result_table[
+  !is.na(result_table$padj) &
+    result_table$padj < params_fdr_threshold,
+  ,
+  drop = FALSE
+]
+
+utils::write.table(
+  result_table,
+  file.path(params_output_dir, "deseq2_results.tsv"),
+  sep = "\t",
+  quote = FALSE,
+  col.names = NA
+)
+```
+
+```{r deseq2-volcano, fig.width=8, fig.height=6}
+plot_results <- data.frame(
+  feature = rownames(result_table),
+  result_table,
+  row.names = NULL,
+  check.names = FALSE
+)
+plot_results$significant <- !is.na(plot_results$padj) &
+  plot_results$padj < params_fdr_threshold
+
+ggplot2::ggplot(
+  plot_results,
+  ggplot2::aes(x = .data$log2FoldChange, y = -log10(.data$padj))
+) +
+  ggplot2::geom_point(
+    ggplot2::aes(colour = .data$significant),
+    alpha = 0.7
+  ) +
+  ggplot2::labs(
+    x = paste0("log2 fold change: ", params_comparison_level, " / ", params_reference_level),
+    y = "-log10 adjusted p-value",
+    colour = paste0("FDR < ", params_fdr_threshold)
+  ) +
+  ggplot2::theme_classic()
+```
+
+DESeq2 is one possible method, not a universal microbiome default. Results should be checked against compositional differential-abundance methods such as ANCOM-BC2 or ALDEx2 where the scientific conclusion depends heavily on the selected method.
+
+# 19. Save the analysis state
+
+```{r save-analysis}
+saveRDS(physeq, file.path(params_output_dir, "phyloseq_unfiltered.rds"))
+saveRDS(physeq_prevalence, file.path(params_output_dir, "phyloseq_filtered.rds"))
+saveRDS(deseq_data, file.path(params_output_dir, "deseq2_dataset.rds"))
+```
+
+# Session information
+
+```{r session-info}
+print(sessionInfo())
+```
